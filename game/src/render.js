@@ -1,1478 +1,1163 @@
+// Lanterndeep renderer.
+//
+// The frame is painted in strict back-to-front passes so that light can
+// be composited over the finished stonework:
+//
+//   1. backdrop wash + drifting silt motes
+//   2. floor slabs (tone variation, puddles, cracks)
+//   3. wall blocks with a raised cap and a shadowed front face
+//   4. set dressing: moss, runes, the exit gate, ember shards
+//   5. route dots, footstep ripples, the lantern-bearer, particles
+//   6. darkness sheet with a radial lantern cut-out and pulse rings
+//   7. chrome: stat strip, parchment sidebar, banner, modals
+//
+// Everything is drawn with plain Canvas2D paths; there are no image
+// assets, so the game folder stays fully offline.
 (function (global) {
   "use strict";
 
-  var Lanterndeep = (global.Lanterndeep = global.Lanterndeep || {});
+  var root = (global.Lanterndeep = global.Lanterndeep || {});
 
-  var WIDTH = 1280;
-  var HEIGHT = 800;
+  // ------------------------------------------------------------------
+  // Geometry. The canvas is a fixed 1280x800 stage; CSS scales it.
+  // ------------------------------------------------------------------
+  var STAGE_W = 1280;
+  var STAGE_H = 800;
+  var MARGIN = 14;
 
-  var LAYOUT = {
-    width: WIDTH,
-    height: HEIGHT,
-    topBar: { x: 16, y: 12, w: 900, h: 64 },
-    viewport: { x: 16, y: 86, w: 900, h: 702 },
-    sidebar: { x: 928, y: 12, w: 336, h: 776 },
-    minimap: { x: 948, y: 112, w: 296, h: 274 },
-    objectiveCard: { x: 948, y: 400, w: 296, h: 158 },
-    controlsCard: { x: 948, y: 570, w: 296, h: 202 },
-    buttons: {
-      pulse: { x: 960, y: 718, w: 124, h: 40 },
-      restart: { x: 1094, y: 718, w: 66, h: 40 },
-      mute: { x: 1168, y: 718, w: 64, h: 40 },
-      startAction: { x: 470, y: 582, w: 340, h: 56 },
-      modalPrimary: { x: 470, y: 570, w: 340, h: 54 },
-      modalSecondary: { x: 520, y: 638, w: 240, h: 38 }
-    }
+  var VIEW = { x: MARGIN, y: 92, w: 892, h: STAGE_H - 92 - MARGIN };
+  var SIDE = { x: VIEW.x + VIEW.w + 12, y: MARGIN, w: STAGE_W - VIEW.w - MARGIN * 2 - 12, h: STAGE_H - MARGIN * 2 };
+  var STRIP = { x: MARGIN, y: MARGIN, w: VIEW.w, h: 66 };
+
+  var MAP_BOX = { x: SIDE.x + 18, y: SIDE.y + 108, w: SIDE.w - 36, h: 272 };
+  var GOAL_BOX = { x: SIDE.x + 18, y: MAP_BOX.y + MAP_BOX.h + 14, w: SIDE.w - 36, h: 138 };
+  var KEYS_BOX = { x: SIDE.x + 18, y: GOAL_BOX.y + GOAL_BOX.h + 14, w: SIDE.w - 36, h: 148 };
+
+  var BUTTONS = {
+    pulse: { x: SIDE.x + 18, y: STAGE_H - MARGIN - 52, w: 150, h: 44 },
+    restart: { x: SIDE.x + 178, y: STAGE_H - MARGIN - 52, w: 66, h: 44 },
+    mute: { x: SIDE.x + 254, y: STAGE_H - MARGIN - 52, w: 72, h: 44 },
+    startAction: { x: STAGE_W / 2 - 170, y: 598, w: 340, h: 56 },
+    modalPrimary: { x: STAGE_W / 2 - 252, y: 548, w: 244, h: 52 },
+    modalSecondary: { x: STAGE_W / 2 + 8, y: 548, w: 244, h: 52 }
   };
 
+  var LAYOUT = {
+    width: STAGE_W,
+    height: STAGE_H,
+    view: VIEW,
+    sidebar: SIDE,
+    buttons: BUTTONS
+  };
+
+  // ------------------------------------------------------------------
+  // Palette: deep teal stone, brass trim, parchment, ember, cyan gate.
+  // ------------------------------------------------------------------
+  var INK = {
+    abyss: "#04121b",
+    deepWater: "#08222f",
+    floorA: "#17333f",
+    floorB: "#10262f",
+    floorEdge: "rgba(4, 14, 20, 0.55)",
+    wallCap: "#2c4b57",
+    wallCapLit: "#3d6371",
+    wallFace: "#162e38",
+    wallFaceDark: "#0c1e27",
+    mortar: "rgba(5, 16, 22, 0.6)",
+    brass: "#c8a468",
+    brassDim: "rgba(200, 164, 104, 0.45)",
+    parchment: "#e9dcbf",
+    parchmentShade: "#d9c69e",
+    parchmentInk: "#3a2d1c",
+    parchmentSoft: "#6d5836",
+    ember: "#ffb84d",
+    emberCore: "#fff3d6",
+    gate: "#4fe8d8",
+    gateDeep: "#0b6e66",
+    cream: "#f2e7cd",
+    muted: "#9db8b4"
+  };
+
+  var SERIF = "Georgia, 'Times New Roman', serif";
+  var SANS = "'Segoe UI', 'Helvetica Neue', Arial, sans-serif";
+
+  // ------------------------------------------------------------------
+  // Small numeric / colour helpers.
+  // ------------------------------------------------------------------
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function mixHex(hexA, hexB, t) {
+    var a = parseInt(hexA.slice(1), 16);
+    var b = parseInt(hexB.slice(1), 16);
+    var r = Math.round(lerp((a >> 16) & 255, (b >> 16) & 255, t));
+    var g = Math.round(lerp((a >> 8) & 255, (b >> 8) & 255, t));
+    var bl = Math.round(lerp(a & 255, b & 255, t));
+    return "rgb(" + r + "," + g + "," + bl + ")";
+  }
+
+  function rgba(hex, alpha) {
+    var n = parseInt(hex.slice(1), 16);
+    return (
+      "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + alpha + ")"
+    );
+  }
+
+  function fmtClock(seconds) {
+    var whole = Math.max(0, Math.floor(seconds));
+    var mm = Math.floor(whole / 60);
+    var ss = whole % 60;
+    return (mm < 10 ? "0" : "") + mm + ":" + (ss < 10 ? "0" : "") + ss;
+  }
+
+  // Deterministic per-tile jitter so stonework does not shimmer.
+  function tileHash(x, y, salt) {
+    var h = (x * 374761393 + y * 668265263 + salt * 2246822519) >>> 0;
+    h = (h ^ (h >> 13)) >>> 0;
+    h = Math.imul(h, 1274126177) >>> 0;
+    return ((h ^ (h >> 16)) >>> 0) / 4294967295;
+  }
+
+  // ------------------------------------------------------------------
+  // Path helpers.
+  // ------------------------------------------------------------------
   function roundRectPath(ctx, x, y, w, h, r) {
-    var rad = Math.min(r, w * 0.5, h * 0.5);
+    var rad = Math.min(r, w / 2, h / 2);
     ctx.beginPath();
     ctx.moveTo(x + rad, y);
     ctx.lineTo(x + w - rad, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.arcTo(x + w, y, x + w, y + rad, rad);
     ctx.lineTo(x + w, y + h - rad);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.arcTo(x + w, y + h, x + w - rad, y + h, rad);
     ctx.lineTo(x + rad, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.arcTo(x, y + h, x, y + h - rad, rad);
     ctx.lineTo(x, y + rad);
-    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.arcTo(x, y, x + rad, y, rad);
     ctx.closePath();
   }
 
-  function formatTime(seconds) {
-    var total = Math.max(0, Math.floor(seconds));
-    var mins = Math.floor(total / 60);
-    var secs = total % 60;
-    return (mins < 10 ? "0" : "") + mins + ":" + (secs < 10 ? "0" : "") + secs;
+  function diamondPath(ctx, cx, cy, rx, ry) {
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - ry);
+    ctx.lineTo(cx + rx, cy);
+    ctx.lineTo(cx, cy + ry);
+    ctx.lineTo(cx - rx, cy);
+    ctx.closePath();
   }
 
-  function createParchmentTexture(w, h) {
-    var off = document.createElement("canvas");
-    off.width = w;
-    off.height = h;
-    var octx = off.getContext("2d");
+  function text(ctx, str, x, y, font, fill, align) {
+    ctx.font = font;
+    ctx.fillStyle = fill;
+    ctx.textAlign = align || "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(str, x, y);
+  }
 
-    // Base warm aged parchment gradient
-    var baseGrad = octx.createLinearGradient(0, 0, w, h);
-    baseGrad.addColorStop(0, "#efe3cb");
-    baseGrad.addColorStop(0.45, "#e6d5b4");
-    baseGrad.addColorStop(1, "#d8c199");
-    octx.fillStyle = baseGrad;
-    octx.fillRect(0, 0, w, h);
-
-    // Organic sepia wash patches
-    var rng = Lanterndeep.createRNG(88421);
-    for (var i = 0; i < 28; i++) {
-      var px = rng.range(0, w);
-      var py = rng.range(0, h);
-      var pr = rng.range(45, 160);
-      var stain = octx.createRadialGradient(px, py, 2, px, py, pr);
-      stain.addColorStop(0, "rgba(138, 98, 52, 0.065)");
-      stain.addColorStop(1, "rgba(138, 98, 52, 0)");
-      octx.fillStyle = stain;
-      octx.fillRect(px - pr, py - pr, pr * 2, pr * 2);
+  function wrapLines(ctx, str, maxWidth) {
+    var words = str.split(" ");
+    var lines = [];
+    var current = "";
+    for (var i = 0; i < words.length; i++) {
+      var trial = current ? current + " " + words[i] : words[i];
+      if (ctx.measureText(trial).width > maxWidth && current) {
+        lines.push(current);
+        current = words[i];
+      } else {
+        current = trial;
+      }
     }
-
-    // Subtle paper fiber speckles
-    for (var s = 0; s < 1400; s++) {
-      var sx = rng.range(0, w);
-      var sy = rng.range(0, h);
-      var alpha = rng.range(0.025, 0.07);
-      octx.fillStyle = rng.chance(0.5)
-        ? "rgba(88, 62, 34, " + alpha.toFixed(3) + ")"
-        : "rgba(255, 250, 236, " + alpha.toFixed(3) + ")";
-      octx.fillRect(sx, sy, rng.range(1, 2.5), rng.range(1, 2));
-    }
-
-    // Aged vignette around perimeter
-    var vig = octx.createRadialGradient(w * 0.5, h * 0.5, Math.min(w, h) * 0.34, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
-    vig.addColorStop(0, "rgba(90, 58, 28, 0)");
-    vig.addColorStop(1, "rgba(74, 46, 20, 0.28)");
-    octx.fillStyle = vig;
-    octx.fillRect(0, 0, w, h);
-
-    return off;
+    if (current) lines.push(current);
+    return lines;
   }
 
-  function computeTileSize(maze) {
-    if (maze.cols <= 13) return 56;
-    if (maze.cols <= 17) return 48;
-    if (maze.cols <= 21) return 42;
-    if (maze.cols <= 25) return 42;
-    return 40;
-  }
-
+  // ------------------------------------------------------------------
+  // Renderer factory.
+  // ------------------------------------------------------------------
   function createRenderer(canvas) {
     var ctx = canvas.getContext("2d");
-    var dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-    canvas.width = WIDTH * dpr;
-    canvas.height = HEIGHT * dpr;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // Off-screen sheet reused for the darkness / lantern cut-out pass.
+    var shade = document.createElement("canvas");
+    shade.width = STAGE_W;
+    shade.height = STAGE_H;
+    var shadeCtx = shade.getContext("2d");
 
-    var sidebarParchment = createParchmentTexture(LAYOUT.sidebar.w, LAYOUT.sidebar.h);
-    var modalParchment = createParchmentTexture(660, 500);
+    // Camera state: the whole maze is fitted into VIEW, with a gentle
+    // lean toward the player so big depths feel less static.
+    var cam = { tile: 32, ox: VIEW.x, oy: VIEW.y, leanX: 0, leanY: 0 };
 
-    var camera = { x: 0, y: 0, initialized: false };
-
-    function resetCamera() {
-      camera.initialized = false;
+    function fitCamera(maze) {
+      var tile = Math.min(VIEW.w / maze.cols, VIEW.h / maze.rows);
+      cam.tile = tile;
+      cam.ox = VIEW.x + (VIEW.w - tile * maze.cols) / 2;
+      cam.oy = VIEW.y + (VIEW.h - tile * maze.rows) / 2;
     }
 
-    function getViewportMetrics(maze) {
-      var vp = LAYOUT.viewport;
-      var tile = computeTileSize(maze);
-      var worldW = maze.cols * tile;
-      var worldH = maze.rows * tile;
+    function resetCamera() {
+      cam.leanX = 0;
+      cam.leanY = 0;
+    }
+
+    function tileToPx(tx, ty) {
+      return { x: cam.ox + tx * cam.tile, y: cam.oy + ty * cam.tile };
+    }
+
+    function screenToTile(maze, px, py) {
+      if (!maze) return null;
+      // Clicks on the parchment chart route the walker too.
+      var chart = chartGeometry(maze);
+      if (px >= chart.x && px <= chart.x + chart.w && py >= chart.y && py <= chart.y + chart.h) {
+        var cx = Math.floor((px - chart.x) / chart.cell);
+        var cy = Math.floor((py - chart.y) / chart.cell);
+        if (cx >= 0 && cy >= 0 && cx < maze.cols && cy < maze.rows) return { x: cx, y: cy };
+        return null;
+      }
+      var tx = Math.floor((px - cam.ox) / cam.tile);
+      var ty = Math.floor((py - cam.oy) / cam.tile);
+      if (tx < 0 || ty < 0 || tx >= maze.cols || ty >= maze.rows) return null;
+      return { x: tx, y: ty };
+    }
+
+    function chartGeometry(maze) {
+      var inner = { x: MAP_BOX.x + 14, y: MAP_BOX.y + 34, w: MAP_BOX.w - 28, h: MAP_BOX.h - 66 };
+      var cell = Math.min(inner.w / maze.cols, inner.h / maze.rows);
       return {
-        vp: vp,
-        tile: tile,
-        worldW: worldW,
-        worldH: worldH
+        x: inner.x + (inner.w - cell * maze.cols) / 2,
+        y: inner.y + (inner.h - cell * maze.rows) / 2,
+        w: cell * maze.cols,
+        h: cell * maze.rows,
+        cell: cell
       };
     }
 
-    function updateCamera(maze, playerPos, dt) {
-      var m = getViewportMetrics(maze);
-      var vp = m.vp;
-      var targetX;
-      var targetY;
-
-      if (m.worldW <= vp.w - 24) {
-        targetX = (m.worldW - vp.w) * 0.5;
-      } else {
-        targetX = (playerPos.x + 0.5) * m.tile - vp.w * 0.5;
-        targetX = Math.max(-20, Math.min(m.worldW - vp.w + 20, targetX));
-      }
-
-      if (m.worldH <= vp.h - 24) {
-        targetY = (m.worldH - vp.h) * 0.5;
-      } else {
-        targetY = (playerPos.y + 0.5) * m.tile - vp.h * 0.5;
-        targetY = Math.max(-20, Math.min(m.worldH - vp.h + 20, targetY));
-      }
-
-      if (!camera.initialized) {
-        camera.x = targetX;
-        camera.y = targetY;
-        camera.initialized = true;
-      } else {
-        var factor = 1 - Math.exp(-8.5 * dt);
-        camera.x += (targetX - camera.x) * factor;
-        camera.y += (targetY - camera.y) * factor;
-      }
-
-      return m;
-    }
-
-    function screenToTile(maze, mx, my) {
-      var vp = LAYOUT.viewport;
-      if (mx >= vp.x && mx <= vp.x + vp.w && my >= vp.y && my <= vp.y + vp.h) {
-        var tile = computeTileSize(maze);
-        var wx = mx - vp.x + camera.x;
-        var wy = my - vp.y + camera.y;
-        var tx = Math.floor(wx / tile);
-        var ty = Math.floor(wy / tile);
-        if (tx >= 0 && ty >= 0 && tx < maze.cols && ty < maze.rows) {
-          return { x: tx, y: ty, source: "viewport" };
-        }
-      }
-
-      var mm = LAYOUT.minimap;
-      if (mx >= mm.x && mx <= mm.x + mm.w && my >= mm.y && my <= mm.y + mm.h) {
-        var pad = 16;
-        var innerW = mm.w - pad * 2;
-        var innerH = mm.h - pad * 2;
-        var cell = Math.min(innerW / maze.cols, innerH / maze.rows);
-        var ox = mm.x + (mm.w - cell * maze.cols) * 0.5;
-        var oy = mm.y + (mm.h - cell * maze.rows) * 0.5;
-        var mtx = Math.floor((mx - ox) / cell);
-        var mty = Math.floor((my - oy) / cell);
-        if (mtx >= 0 && mty >= 0 && mtx < maze.cols && mty < maze.rows) {
-          return { x: mtx, y: mty, source: "minimap" };
-        }
-      }
-
-      return null;
-    }
-
-    function drawEmberIcon(cx, cy, radius, lit) {
-      ctx.save();
-      ctx.translate(cx, cy);
-      if (lit) {
-        var glow = ctx.createRadialGradient(0, 0, 1, 0, 0, radius * 2.1);
-        glow.addColorStop(0, "rgba(255, 196, 86, 0.72)");
-        glow.addColorStop(0.6, "rgba(255, 118, 38, 0.25)");
-        glow.addColorStop(1, "rgba(255, 118, 38, 0)");
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(0, 0, radius * 2.1, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      ctx.beginPath();
-      ctx.moveTo(0, -radius * 1.15);
-      ctx.lineTo(radius * 0.8, 0);
-      ctx.lineTo(0, radius * 1.15);
-      ctx.lineTo(-radius * 0.8, 0);
-      ctx.closePath();
-
-      if (lit) {
-        var g = ctx.createLinearGradient(0, -radius, 0, radius);
-        g.addColorStop(0, "#fff2bd");
-        g.addColorStop(0.45, "#ffb443");
-        g.addColorStop(1, "#e8631f");
-        ctx.fillStyle = g;
-        ctx.fill();
-        ctx.strokeStyle = "#fff4d0";
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-      } else {
-        ctx.fillStyle = "rgba(74, 58, 40, 0.16)";
-        ctx.fill();
-        ctx.strokeStyle = "rgba(84, 62, 40, 0.45)";
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    function drawCompassRose(cx, cy, radius, inkColor) {
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.strokeStyle = inkColor;
-      ctx.fillStyle = inkColor;
-      ctx.lineWidth = 1;
-
-      ctx.beginPath();
-      ctx.arc(0, 0, radius * 0.75, 0, Math.PI * 2);
-      ctx.stroke();
-
-      for (var i = 0; i < 4; i++) {
-        ctx.save();
-        ctx.rotate((i * Math.PI) / 2);
-        ctx.beginPath();
-        ctx.moveTo(0, -radius);
-        ctx.lineTo(radius * 0.18, -radius * 0.18);
-        ctx.lineTo(0, 0);
-        ctx.closePath();
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.moveTo(0, -radius);
-        ctx.lineTo(-radius * 0.18, -radius * 0.18);
-        ctx.lineTo(0, 0);
-        ctx.closePath();
-        ctx.stroke();
-        ctx.restore();
-      }
-      ctx.restore();
-    }
-
-    function drawBackgroundFrame() {
-      var bg = ctx.createLinearGradient(0, 0, WIDTH, HEIGHT);
-      bg.addColorStop(0, "#07141c");
-      bg.addColorStop(0.55, "#051017");
-      bg.addColorStop(1, "#040b10");
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, WIDTH, HEIGHT);
-
-      // Subtle abyssal teal atmospheric glow behind maze
-      var ambient = ctx.createRadialGradient(460, 420, 40, 460, 420, 560);
-      ambient.addColorStop(0, "rgba(24, 92, 108, 0.16)");
-      ambient.addColorStop(1, "rgba(6, 17, 24, 0)");
-      ctx.fillStyle = ambient;
-      ctx.fillRect(0, 0, WIDTH, HEIGHT);
-    }
-
-    function drawTopHud(state) {
-      var bar = LAYOUT.topBar;
-      var maze = state.maze;
-
-      roundRectPath(ctx, bar.x, bar.y, bar.w, bar.h, 8);
-      var grad = ctx.createLinearGradient(bar.x, bar.y, bar.x, bar.y + bar.h);
-      grad.addColorStop(0, "#102734");
-      grad.addColorStop(1, "#091822");
+    // --------------------------------------------------------------
+    // Pass 1: backdrop.
+    // --------------------------------------------------------------
+    function paintBackdrop(state) {
+      var grad = ctx.createRadialGradient(430, 330, 120, 430, 380, 980);
+      grad.addColorStop(0, "#0c2733");
+      grad.addColorStop(0.55, INK.deepWater);
+      grad.addColorStop(1, INK.abyss);
       ctx.fillStyle = grad;
-      ctx.fill();
-      ctx.strokeStyle = "rgba(212, 178, 118, 0.45)";
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
+      ctx.fillRect(0, 0, STAGE_W, STAGE_H);
 
-      var collected = state.collectedShards;
-      var totalShards = maze.shards.length;
-      var exploredPct = Lanterndeep.Maze.getExplorationPercent(maze);
-
-      var cells = [
-        { label: "DEPTH", value: maze.level.id + " / " + Lanterndeep.LEVELS.length, width: 112, accent: "#e8d7b7" },
-        { label: "TIME", value: formatTime(state.elapsed), width: 136, accent: "#f3e6cc" },
-        { label: "STEPS", value: String(state.steps), width: 116, accent: "#f3e6cc" },
-        {
-          label: "EMBER SHARDS",
-          value: collected + " / " + totalShards,
-          width: 158,
-          accent: collected >= totalShards ? "#52f4dc" : "#ffbe55",
-          icon: "ember"
-        },
-        { label: "CHARTED", value: exploredPct + "%", width: 138, accent: "#88d9cf" },
-        {
-          label: "REVEAL PULSE",
-          value: state.pulsesLeft + " / " + maze.level.pulses,
-          width: 184,
-          accent: state.pulsesLeft > 0 ? "#52f4dc" : "#7b8d94",
-          pips: { left: state.pulsesLeft, max: maze.level.pulses }
-        }
-      ];
-
-      var curX = bar.x + 10;
-      var gap = 7;
-
-      for (var i = 0; i < cells.length; i++) {
-        var cell = cells[i];
-        var cy = bar.y + 7;
-        var ch = bar.h - 14;
-
-        roundRectPath(ctx, curX, cy, cell.width, ch, 6);
-        ctx.fillStyle = "rgba(4, 13, 19, 0.62)";
-        ctx.fill();
-        ctx.strokeStyle = "rgba(198, 168, 114, 0.22)";
-        ctx.lineWidth = 1;
-        ctx.stroke();
-
-        ctx.textAlign = "left";
-        ctx.textBaseline = "top";
-        ctx.font = "600 10px 'Trebuchet MS', 'Segoe UI', sans-serif";
-        ctx.fillStyle = "#a59c87";
-        ctx.fillText(cell.label, curX + 11, cy + 7);
-
-        ctx.textBaseline = "alphabetic";
-        ctx.font = "700 19px Georgia, serif";
-        ctx.fillStyle = cell.accent;
-
-        if (cell.icon === "ember") {
-          drawEmberIcon(curX + 20, cy + 34, 7, collected > 0);
-          ctx.fillText(cell.value, curX + 35, cy + 41);
-        } else if (cell.pips) {
-          ctx.fillText(cell.value, curX + 11, cy + 41);
-          var pipStart = curX + 80;
-          for (var p = 0; p < cell.pips.max; p++) {
-            var px = pipStart + p * 21;
-            var py = cy + 34;
-            ctx.beginPath();
-            ctx.arc(px, py, 5.5, 0, Math.PI * 2);
-            if (p < cell.pips.left) {
-              ctx.fillStyle = "#48f2d8";
-              ctx.fill();
-              ctx.strokeStyle = "#d9fff8";
-              ctx.lineWidth = 1.2;
-              ctx.stroke();
-            } else {
-              ctx.fillStyle = "rgba(120, 146, 156, 0.22)";
-              ctx.fill();
-              ctx.strokeStyle = "rgba(120, 146, 156, 0.45)";
-              ctx.lineWidth = 1;
-              ctx.stroke();
-            }
-          }
-        } else {
-          ctx.fillText(cell.value, curX + 11, cy + 41);
-        }
-
-        curX += cell.width + gap;
-      }
-    }
-
-    function drawWallTile(x, y, size, decor, lightFactor, hasFloorSouth, hasFloorNorth, time) {
-      // Base sunken stone masonry
-      var shade = decor.tone * 7;
-      var r = Math.round(25 + shade + lightFactor * 26);
-      var g = Math.round(52 + shade + lightFactor * 26);
-      var b = Math.round(64 + shade + lightFactor * 16);
-
-      ctx.fillStyle = "rgb(" + r + "," + g + "," + b + ")";
-      ctx.fillRect(x, y, size + 0.6, size + 0.6);
-
-      // Stone top cap bevel
-      var capH = Math.max(4, size * 0.16);
-      ctx.fillStyle = "rgba(155, 206, 214, " + (0.08 + lightFactor * 0.12).toFixed(3) + ")";
-      ctx.fillRect(x, y, size, capH);
-
-      // Masonry mortar lines
-      ctx.strokeStyle = "rgba(4, 14, 20, " + (0.42 + lightFactor * 0.18).toFixed(3) + ")";
-      ctx.lineWidth = 1;
-      var midY = y + size * 0.5;
-      ctx.beginPath();
-      ctx.moveTo(x, midY);
-      ctx.lineTo(x + size, midY);
-      var v1 = x + size * decor.brickOffset;
-      ctx.moveTo(v1, y);
-      ctx.lineTo(v1, midY);
-      var v2 = x + size * ((decor.brickOffset + 0.5) % 1);
-      ctx.moveTo(v2, midY);
-      ctx.lineTo(v2, y + size);
-      ctx.stroke();
-
-      // Southern stone ledge face when overlooking a corridor
-      if (hasFloorSouth) {
-        var faceH = Math.max(6, size * 0.22);
-        var fg = ctx.createLinearGradient(x, y + size - faceH, x, y + size);
-        fg.addColorStop(0, "rgba(9, 25, 34, 0.35)");
-        fg.addColorStop(1, "rgba(4, 12, 18, 0.85)");
-        ctx.fillStyle = fg;
-        ctx.fillRect(x, y + size - faceH, size, faceH);
-      }
-
-      if (hasFloorNorth) {
-        ctx.fillStyle = "rgba(218, 198, 152, " + (0.06 + lightFactor * 0.12).toFixed(3) + ")";
-        ctx.fillRect(x, y, size, 2);
-      }
-
-      // Sea-moss patina
-      if (decor.moss > 0) {
-        var mx = decor.mossCorner % 2 === 0 ? x + size * 0.22 : x + size * 0.78;
-        var my = decor.mossCorner < 2 ? y + size * 0.24 : y + size * 0.74;
-        var mr = size * (0.14 + decor.moss * 0.12);
-        ctx.fillStyle = "rgba(46, 134, 118, " + (0.16 + lightFactor * 0.24).toFixed(3) + ")";
-        ctx.beginPath();
-        ctx.arc(mx, my, mr, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Faint carved nautical wall rune
-      if (decor.rune && lightFactor > 0.15) {
-        var glowA = (0.12 + 0.08 * Math.sin(time * 2.2 + x)) * lightFactor;
-        ctx.strokeStyle = "rgba(86, 224, 204, " + glowA.toFixed(3) + ")";
-        ctx.lineWidth = 1.1;
-        ctx.beginPath();
-        ctx.arc(x + size * 0.5, y + size * 0.5, size * 0.16, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-    }
-
-    function drawFloorTile(x, y, size, decor, lightFactor, hasWallNorth, time) {
-      // Damp sunken flagstone with subtle warm shift under lantern
-      var shade = decor.tone * 6;
-      var r = Math.round(13 + shade + lightFactor * 36);
-      var g = Math.round(32 + shade + lightFactor * 34);
-      var b = Math.round(42 + shade + lightFactor * 18);
-
-      ctx.fillStyle = "rgb(" + r + "," + g + "," + b + ")";
-      ctx.fillRect(x, y, size + 0.5, size + 0.5);
-
-      // Subtle stone tile outline
-      ctx.strokeStyle = "rgba(5, 16, 24, 0.45)";
-      ctx.lineWidth = 1;
-      ctx.strokeRect(x + 0.5, y + 0.5, size - 1, size - 1);
-
-      // Soft inner flagstone bevel
-      ctx.strokeStyle = "rgba(182, 212, 216, " + (0.035 + lightFactor * 0.065).toFixed(3) + ")";
-      ctx.strokeRect(x + 3, y + 3, size - 6, size - 6);
-
-      // Shadow cast from northern wall
-      if (hasWallNorth) {
-        var sh = ctx.createLinearGradient(x, y, x, y + size * 0.34);
-        sh.addColorStop(0, "rgba(2, 9, 14, 0.58)");
-        sh.addColorStop(1, "rgba(2, 9, 14, 0)");
-        ctx.fillStyle = sh;
-        ctx.fillRect(x, y, size, size * 0.34);
-      }
-
-      // Shallow water puddle with shimmering caustics
-      if (decor.puddle) {
-        var shimmer = 0.5 + 0.5 * Math.sin(time * 2.1 + decor.puddlePhase);
-        ctx.fillStyle = "rgba(44, 152, 164, " + (0.08 + lightFactor * 0.11).toFixed(3) + ")";
-        ctx.beginPath();
-        ctx.ellipse(x + size * 0.52, y + size * 0.56, size * 0.28, size * 0.17, 0.25, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.strokeStyle = "rgba(128, 244, 232, " + ((0.06 + shimmer * 0.12) * (0.4 + lightFactor)).toFixed(3) + ")";
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.arc(x + size * 0.48, y + size * 0.54, size * (0.09 + shimmer * 0.06), 0, Math.PI * 1.3);
-        ctx.stroke();
-      }
-    }
-
-    function drawExitGate(wx, wy, size, unlocked, time) {
-      var cx = wx + size * 0.5;
-      var cy = wy + size * 0.5;
-      var pulse = 0.5 + 0.5 * Math.sin(time * (unlocked ? 4.2 : 2.0));
-
+      // Slow silt motes drifting through the flooded hall.
       ctx.save();
-
-      // Radiant cyan floor halo
-      var haloR = size * (unlocked ? 1.45 + pulse * 0.22 : 0.95 + pulse * 0.1);
-      var halo = ctx.createRadialGradient(cx, cy, size * 0.1, cx, cy, haloR);
-      if (unlocked) {
-        halo.addColorStop(0, "rgba(96, 255, 238, 0.78)");
-        halo.addColorStop(0.45, "rgba(38, 224, 204, 0.34)");
-        halo.addColorStop(1, "rgba(38, 224, 204, 0)");
-      } else {
-        halo.addColorStop(0, "rgba(68, 198, 192, 0.36)");
-        halo.addColorStop(0.55, "rgba(36, 134, 138, 0.14)");
-        halo.addColorStop(1, "rgba(36, 134, 138, 0)");
-      }
-      ctx.fillStyle = halo;
-      ctx.beginPath();
-      ctx.arc(cx, cy, haloR, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Stone plinth & archway
-      var archW = size * 0.72;
-      var archH = size * 0.76;
-      var ax = cx - archW * 0.5;
-      var ay = cy - archH * 0.5;
-
-      // Portal interior
-      ctx.beginPath();
-      ctx.arc(cx, ay + archW * 0.42, archW * 0.36, Math.PI, 0, false);
-      ctx.lineTo(cx + archW * 0.36, ay + archH - 3);
-      ctx.lineTo(cx - archW * 0.36, ay + archH - 3);
-      ctx.closePath();
-
-      if (unlocked) {
-        var portalGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, archW * 0.55);
-        portalGrad.addColorStop(0, "#e6fffb");
-        portalGrad.addColorStop(0.45, "#42f5dc");
-        portalGrad.addColorStop(1, "#0d747a");
-        ctx.fillStyle = portalGrad;
-        ctx.fill();
-
-        // Swirling vortex rings
-        ctx.strokeStyle = "rgba(230, 255, 252, 0.75)";
-        ctx.lineWidth = 1.5;
+      for (var i = 0; i < 46; i++) {
+        var seed = tileHash(i, 7, 31);
+        var mx = (seed * STAGE_W + state.time * (4 + seed * 7)) % STAGE_W;
+        var my = (tileHash(i, 13, 17) * STAGE_H + Math.sin(state.time * 0.4 + i) * 9 + STAGE_H) % STAGE_H;
+        ctx.globalAlpha = 0.05 + seed * 0.1;
+        ctx.fillStyle = "#bfe6da";
         ctx.beginPath();
-        ctx.arc(cx, cy + 2, size * (0.16 + 0.05 * pulse), time * 2.5, time * 2.5 + Math.PI * 1.45);
-        ctx.stroke();
-      } else {
-        ctx.fillStyle = "#0a2029";
+        ctx.arc(mx, my, 0.8 + seed * 1.7, 0, Math.PI * 2);
         ctx.fill();
-
-        // Sealed rune bars
-        ctx.strokeStyle = "rgba(88, 214, 206, " + (0.45 + pulse * 0.3).toFixed(3) + ")";
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.moveTo(cx - archW * 0.24, cy - archH * 0.1);
-        ctx.lineTo(cx + archW * 0.24, cy + archH * 0.24);
-        ctx.moveTo(cx + archW * 0.24, cy - archH * 0.1);
-        ctx.lineTo(cx - archW * 0.24, cy + archH * 0.24);
-        ctx.stroke();
       }
-
-      // Carved cyan-trimmed arch border
-      ctx.strokeStyle = unlocked ? "#92fff0" : "#56bdb8";
-      ctx.lineWidth = unlocked ? 3 : 2.2;
-      ctx.beginPath();
-      ctx.arc(cx, ay + archW * 0.42, archW * 0.4, Math.PI, 0, false);
-      ctx.lineTo(cx + archW * 0.4, ay + archH - 2);
-      ctx.moveTo(cx - archW * 0.4, ay + archW * 0.42);
-      ctx.lineTo(cx - archW * 0.4, ay + archH - 2);
-      ctx.stroke();
-
-      // Glowing keystone diamond at top of arch
-      ctx.fillStyle = unlocked ? "#ffffff" : "#6fe4d8";
-      ctx.beginPath();
-      ctx.moveTo(cx, ay - 3);
-      ctx.lineTo(cx + 4.5, ay + 2);
-      ctx.lineTo(cx, ay + 7);
-      ctx.lineTo(cx - 4.5, ay + 2);
-      ctx.closePath();
-      ctx.fill();
-
-      // Clear floating status tag above exit
-      var tagText = unlocked ? "EXIT OPEN" : "SEALED GATE";
-      ctx.font = "700 10px 'Trebuchet MS', 'Segoe UI', sans-serif";
-      var tw = ctx.measureText(tagText).width + 12;
-      var tx = cx - tw * 0.5;
-      var ty = wy - 15 - (unlocked ? Math.sin(time * 4) * 2 : 0);
-
-      roundRectPath(ctx, tx, ty, tw, 15, 4);
-      ctx.fillStyle = unlocked ? "rgba(7, 46, 52, 0.92)" : "rgba(8, 22, 30, 0.85)";
-      ctx.fill();
-      ctx.strokeStyle = unlocked ? "#5efce4" : "rgba(92, 198, 192, 0.55)";
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillStyle = unlocked ? "#cafff7" : "#92d8d2";
-      ctx.fillText(tagText, cx, ty + 7.8);
-
       ctx.restore();
-    }
 
-    function drawEmberShardWorld(wx, wy, size, shard, time) {
-      var bob = Math.sin(time * 3.4 + shard.phase) * (size * 0.065);
-      var cx = wx + size * 0.5;
-      var cy = wy + size * 0.5 + bob;
-      var pulse = 0.5 + 0.5 * Math.sin(time * 5.2 + shard.phase);
-
-      ctx.save();
-
-      // Warm ember glow
-      var rGlow = size * (0.72 + pulse * 0.16);
-      var glow = ctx.createRadialGradient(cx, cy, 2, cx, cy, rGlow);
-      glow.addColorStop(0, "rgba(255, 224, 130, 0.85)");
-      glow.addColorStop(0.42, "rgba(255, 138, 44, 0.36)");
-      glow.addColorStop(1, "rgba(255, 110, 20, 0)");
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(cx, cy, rGlow, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Subtle ground reflection
-      ctx.fillStyle = "rgba(255, 168, 66, 0.25)";
-      ctx.beginPath();
-      ctx.ellipse(wx + size * 0.5, wy + size * 0.78, size * 0.2, size * 0.08, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Crystal shard facets
-      var r = size * 0.27;
-      ctx.beginPath();
-      ctx.moveTo(cx, cy - r * 1.25);
-      ctx.lineTo(cx + r * 0.78, cy - r * 0.12);
-      ctx.lineTo(cx + r * 0.45, cy + r * 1.05);
-      ctx.lineTo(cx - r * 0.45, cy + r * 1.05);
-      ctx.lineTo(cx - r * 0.78, cy - r * 0.12);
-      ctx.closePath();
-
-      var cg = ctx.createLinearGradient(cx, cy - r, cx, cy + r);
-      cg.addColorStop(0, "#fff8d6");
-      cg.addColorStop(0.38, "#ffbd4a");
-      cg.addColorStop(1, "#e85d1a");
-      ctx.fillStyle = cg;
-      ctx.fill();
-
-      ctx.strokeStyle = "#fff5d2";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-
-      // Inner bright core
-      ctx.fillStyle = "rgba(255, 255, 240, 0.85)";
-      ctx.beginPath();
-      ctx.moveTo(cx, cy - r * 0.65);
-      ctx.lineTo(cx + r * 0.28, cy);
-      ctx.lineTo(cx, cy + r * 0.45);
-      ctx.lineTo(cx - r * 0.28, cy);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.restore();
-    }
-
-    function drawPlayer(wx, wy, size, player, time) {
-      var cx = wx + size * 0.5;
-      var cy = wy + size * 0.5;
-      var walkBob = player.moving ? Math.sin(time * 18) * 1.8 : Math.sin(time * 2.8) * 0.7;
-      var angle = Math.atan2(player.facingY, player.facingX);
-
-      ctx.save();
-      ctx.translate(cx, cy + walkBob);
-
-      // Soft shadow beneath cloak
-      ctx.fillStyle = "rgba(2, 8, 12, 0.55)";
-      ctx.beginPath();
-      ctx.ellipse(0, size * 0.22 - walkBob * 0.5, size * 0.29, size * 0.18, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Lantern held slightly forward
-      var lx = Math.cos(angle) * size * 0.32;
-      var ly = Math.sin(angle) * size * 0.32;
-      var flicker = 0.92 + 0.08 * Math.sin(time * 17.3) + 0.05 * Math.cos(time * 29.1);
-
-      // Warm lantern bloom
-      var lGlow = ctx.createRadialGradient(lx, ly, 1, lx, ly, size * 1.15 * flicker);
-      lGlow.addColorStop(0, "rgba(255, 244, 198, 0.92)");
-      lGlow.addColorStop(0.28, "rgba(255, 184, 72, 0.46)");
-      lGlow.addColorStop(0.65, "rgba(255, 132, 36, 0.14)");
-      lGlow.addColorStop(1, "rgba(255, 132, 36, 0)");
-      ctx.fillStyle = lGlow;
-      ctx.beginPath();
-      ctx.arc(lx, ly, size * 1.15 * flicker, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Cloak & shoulders
-      ctx.fillStyle = "#163547";
-      ctx.strokeStyle = "#d9b77c";
+      // Brass frame around the play field.
+      roundRectPath(ctx, VIEW.x - 3, VIEW.y - 3, VIEW.w + 6, VIEW.h + 6, 8);
+      ctx.strokeStyle = INK.brassDim;
       ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(0, 0, size * 0.28, 0, Math.PI * 2);
-      ctx.fill();
       ctx.stroke();
-
-      // Hood fold
-      ctx.fillStyle = "#214b61";
-      ctx.beginPath();
-      ctx.arc(-Math.cos(angle) * size * 0.05, -Math.sin(angle) * size * 0.05, size * 0.18, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Brass lantern casing
-      ctx.fillStyle = "#e8be6c";
-      ctx.strokeStyle = "#694518";
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.arc(lx, ly, size * 0.125, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // Bright flame heart
-      ctx.fillStyle = "#fffbe4";
-      ctx.beginPath();
-      ctx.arc(lx, ly, size * 0.068 * flicker, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.restore();
+      drawCornerTicks(VIEW.x - 3, VIEW.y - 3, VIEW.w + 6, VIEW.h + 6);
     }
 
-    function drawMazeViewport(state, metrics) {
-      var vp = metrics.vp;
-      var tile = metrics.tile;
-      var maze = state.maze;
-      var time = state.time;
-
-      ctx.save();
-      roundRectPath(ctx, vp.x, vp.y, vp.w, vp.h, 8);
-      ctx.clip();
-
-      // Deep ocean chart background inside viewport
-      var vpBg = ctx.createRadialGradient(
-        vp.x + vp.w * 0.5,
-        vp.y + vp.h * 0.5,
-        30,
-        vp.x + vp.w * 0.5,
-        vp.y + vp.h * 0.5,
-        vp.w * 0.7
-      );
-      vpBg.addColorStop(0, "#091b25");
-      vpBg.addColorStop(1, "#040d13");
-      ctx.fillStyle = vpBg;
-      ctx.fillRect(vp.x, vp.y, vp.w, vp.h);
-
-      // Subtle abyssal sea-chart grid lines behind fog
-      ctx.strokeStyle = "rgba(62, 134, 148, 0.075)";
-      ctx.lineWidth = 1;
-      var offsetX = -(camera.x % tile);
-      var offsetY = -(camera.y % tile);
-      ctx.beginPath();
-      for (var gx = vp.x + offsetX; gx <= vp.x + vp.w; gx += tile) {
-        ctx.moveTo(gx, vp.y);
-        ctx.lineTo(gx, vp.y + vp.h);
-      }
-      for (var gy = vp.y + offsetY; gy <= vp.y + vp.h; gy += tile) {
-        ctx.moveTo(vp.x, gy);
-        ctx.lineTo(vp.x + vp.w, gy);
-      }
-      ctx.stroke();
-
-      // Visible tile range
-      var startCol = Math.max(0, Math.floor(camera.x / tile) - 1);
-      var endCol = Math.min(maze.cols - 1, Math.ceil((camera.x + vp.w) / tile) + 1);
-      var startRow = Math.max(0, Math.floor(camera.y / tile) - 1);
-      var endRow = Math.min(maze.rows - 1, Math.ceil((camera.y + vp.h) / tile) + 1);
-
-      var y, x, wx, wy;
-
-      // Render tiles
-      for (y = startRow; y <= endRow; y++) {
-        for (x = startCol; x <= endCol; x++) {
-          wx = vp.x + x * tile - camera.x;
-          wy = vp.y + y * tile - camera.y;
-
-          var isExit = x === maze.exit.x && y === maze.exit.y;
-          var explored = maze.explored[y][x];
-          var curLight = maze.light[y][x];
-          var pGlow = maze.pulseGlow[y][x];
-
-          // Always give exit cell subtle discoverable beacon once unlocked or explored
-          var effectiveLight = Math.max(curLight, pGlow * 0.9);
-          if (!explored && pGlow <= 0.02 && !(isExit && state.gateOpen)) {
-            continue;
-          }
-
-          var renderBrightness = Math.max(explored ? 0.24 : 0.0, effectiveLight);
-          if (isExit && state.gateOpen) {
-            renderBrightness = Math.max(renderBrightness, 0.55);
-          }
-
-          if (maze.grid[y][x] === 1) {
-            var hasFloorSouth = y + 1 < maze.rows && maze.grid[y + 1][x] === 0;
-            var hasFloorNorth = y - 1 >= 0 && maze.grid[y - 1][x] === 0;
-            drawWallTile(wx, wy, tile, maze.decor[y][x], renderBrightness, hasFloorSouth, hasFloorNorth, time);
-          } else {
-            var hasWallNorth = y - 1 >= 0 && maze.grid[y - 1][x] === 1;
-            drawFloorTile(wx, wy, tile, maze.decor[y][x], renderBrightness, hasWallNorth, time);
-          }
-
-          // Fog dimming for explored but currently unlit areas
-          if (effectiveLight < 0.95) {
-            var fogAlpha = (1 - effectiveLight) * (explored ? 0.52 : 0.72);
-            if (isExit && state.gateOpen) fogAlpha *= 0.35;
-            if (fogAlpha > 0.01) {
-              ctx.fillStyle = "rgba(4, 15, 22, " + fogAlpha.toFixed(3) + ")";
-              ctx.fillRect(wx, wy, tile + 0.6, tile + 0.6);
-            }
-          }
-
-          // Bioluminescent sonar tint during Reveal Pulse
-          if (pGlow > 0.04) {
-            ctx.fillStyle = "rgba(56, 240, 214, " + (pGlow * 0.22).toFixed(3) + ")";
-            ctx.fillRect(wx, wy, tile + 0.5, tile + 0.5);
-          }
-        }
-      }
-
-      // Draw water ripples left by footsteps
-      for (var r = 0; r < state.ripples.length; r++) {
-        var rip = state.ripples[r];
-        var rx = vp.x + (rip.x + 0.5) * tile - camera.x;
-        var ry = vp.y + (rip.y + 0.5) * tile - camera.y;
-        ctx.strokeStyle = "rgba(128, 228, 224, " + (rip.alpha * 0.45).toFixed(3) + ")";
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.arc(rx, ry, rip.radius * tile, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // Draw click-to-move golden parchment path trail
-      if (state.path.length > 0) {
-        ctx.save();
-        ctx.strokeStyle = "rgba(255, 206, 110, 0.72)";
-        ctx.lineWidth = 2.6;
-        ctx.setLineDash([6, 6]);
-        ctx.beginPath();
-        ctx.moveTo(
-          vp.x + (state.player.renderX + 0.5) * tile - camera.x,
-          vp.y + (state.player.renderY + 0.5) * tile - camera.y
-        );
-        for (var p = 0; p < state.path.length; p++) {
-          ctx.lineTo(
-            vp.x + (state.path[p].x + 0.5) * tile - camera.x,
-            vp.y + (state.path[p].y + 0.5) * tile - camera.y
-          );
-        }
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        var lastNode = state.path[state.path.length - 1];
-        var gx2 = vp.x + (lastNode.x + 0.5) * tile - camera.x;
-        var gy2 = vp.y + (lastNode.y + 0.5) * tile - camera.y;
-        ctx.strokeStyle = "rgba(255, 220, 138, 0.9)";
-        ctx.lineWidth = 1.8;
-        ctx.beginPath();
-        ctx.arc(gx2, gy2, tile * (0.22 + 0.04 * Math.sin(time * 6)), 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Draw Exit Gate (visible when explored, pulsed, or unlocked)
-      var ex = maze.exit.x;
-      var ey = maze.exit.y;
-      if (maze.explored[ey][ex] || maze.pulseGlow[ey][ex] > 0.05 || state.gateOpen) {
-        drawExitGate(
-          vp.x + ex * tile - camera.x,
-          vp.y + ey * tile - camera.y,
-          tile,
-          state.gateOpen,
-          time
-        );
-      }
-
-      // Draw Ember Shards in dead ends
-      for (var s = 0; s < maze.shards.length; s++) {
-        var sh = maze.shards[s];
-        if (sh.collected) continue;
-        if (!maze.explored[sh.y][sh.x] && maze.pulseGlow[sh.y][sh.x] <= 0.05) continue;
-        drawEmberShardWorld(
-          vp.x + sh.x * tile - camera.x,
-          vp.y + sh.y * tile - camera.y,
-          tile,
-          sh,
-          time
-        );
-      }
-
-      // Draw Lantern Night-Walker
-      drawPlayer(
-        vp.x + state.player.renderX * tile - camera.x,
-        vp.y + state.player.renderY * tile - camera.y,
-        tile,
-        state.player,
-        time
-      );
-
-      // Soft warm radial lantern atmosphere overlay centered on player
-      var pScreenX = vp.x + (state.player.renderX + 0.5) * tile - camera.x;
-      var pScreenY = vp.y + (state.player.renderY + 0.5) * tile - camera.y;
-      var lanternFlicker = 0.95 + 0.05 * Math.sin(time * 13.7);
-      var lanternR = tile * 4.1 * lanternFlicker;
-
-      ctx.save();
-      ctx.globalCompositeOperation = "lighter";
-      var warmHalo = ctx.createRadialGradient(pScreenX, pScreenY, tile * 0.15, pScreenX, pScreenY, lanternR);
-      warmHalo.addColorStop(0, "rgba(255, 200, 102, 0.24)");
-      warmHalo.addColorStop(0.42, "rgba(245, 148, 52, 0.11)");
-      warmHalo.addColorStop(1, "rgba(245, 148, 52, 0)");
-      ctx.fillStyle = warmHalo;
-      ctx.beginPath();
-      ctx.arc(pScreenX, pScreenY, lanternR, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-
-      // Active Reveal Pulse expanding shockwaves
-      for (var w = 0; w < state.pulseWaves.length; w++) {
-        var wave = state.pulseWaves[w];
-        var wScreenX = vp.x + (wave.x + 0.5) * tile - camera.x;
-        var wScreenY = vp.y + (wave.y + 0.5) * tile - camera.y;
-        var wRadius = wave.radius * tile;
-        var alpha = Math.max(0, 1 - wave.radius / wave.maxRadius);
-
-        ctx.save();
-        ctx.strokeStyle = "rgba(84, 248, 224, " + (alpha * 0.9).toFixed(3) + ")";
-        ctx.lineWidth = 3.2;
-        ctx.beginPath();
-        ctx.arc(wScreenX, wScreenY, wRadius, 0, Math.PI * 2);
-        ctx.stroke();
-
-        ctx.strokeStyle = "rgba(255, 214, 130, " + (alpha * 0.55).toFixed(3) + ")";
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.arc(wScreenX, wScreenY, Math.max(2, wRadius - 8), 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Floating spark / ember / portal particles
-      for (var pt = 0; pt < state.particles.length; pt++) {
-        var part = state.particles[pt];
-        var px2 = vp.x + part.x * tile - camera.x;
-        var py2 = vp.y + part.y * tile - camera.y;
-        ctx.fillStyle = part.color.replace("ALPHA", Math.max(0, part.life / part.maxLife).toFixed(3));
-        ctx.beginPath();
-        ctx.arc(px2, py2, part.size, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Off-screen Exit Beacon Arrow when gate is unlocked on larger depths
-      if (state.gateOpen) {
-        var exitSX = vp.x + (ex + 0.5) * tile - camera.x;
-        var exitSY = vp.y + (ey + 0.5) * tile - camera.y;
-        var margin = 28;
-        var offscreen =
-          exitSX < vp.x + margin ||
-          exitSX > vp.x + vp.w - margin ||
-          exitSY < vp.y + margin ||
-          exitSY > vp.y + vp.h - margin;
-
-        if (offscreen) {
-          var vcx = vp.x + vp.w * 0.5;
-          var vcy = vp.y + vp.h * 0.5;
-          var ang = Math.atan2(exitSY - vcy, exitSX - vcx);
-          var edgeX = Math.max(vp.x + 34, Math.min(vp.x + vp.w - 34, exitSX));
-          var edgeY = Math.max(vp.y + 34, Math.min(vp.y + vp.h - 34, exitSY));
-
-          ctx.save();
-          ctx.translate(edgeX, edgeY);
-          ctx.rotate(ang);
-          ctx.fillStyle = "#52f7df";
-          ctx.strokeStyle = "#062e34";
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.moveTo(14, 0);
-          ctx.lineTo(-10, -9);
-          ctx.lineTo(-5, 0);
-          ctx.lineTo(-10, 9);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-
-      // Subtle inner vignette around viewport edges
-      var edgeVig = ctx.createRadialGradient(
-        vp.x + vp.w * 0.5,
-        vp.y + vp.h * 0.5,
-        vp.h * 0.36,
-        vp.x + vp.w * 0.5,
-        vp.y + vp.h * 0.5,
-        vp.w * 0.66
-      );
-      edgeVig.addColorStop(0, "rgba(0, 0, 0, 0)");
-      edgeVig.addColorStop(1, "rgba(2, 9, 14, 0.52)");
-      ctx.fillStyle = edgeVig;
-      ctx.fillRect(vp.x, vp.y, vp.w, vp.h);
-
-      // Door-Open Banner overlay inside top of viewport
-      if (state.bannerTimer > 0 && state.bannerText) {
-        drawBanner(vp, state.bannerText, state.bannerSubtext, state.bannerTimer, state.bannerDuration);
-      }
-
-      ctx.restore();
-
-      // Viewport brass frame border & corner brackets
-      roundRectPath(ctx, vp.x, vp.y, vp.w, vp.h, 8);
-      ctx.strokeStyle = "rgba(210, 176, 114, 0.5)";
-      ctx.lineWidth = 1.8;
-      ctx.stroke();
-
-      drawBrassCorners(vp.x, vp.y, vp.w, vp.h, 14);
-    }
-
-    function drawBrassCorners(x, y, w, h, len) {
-      ctx.save();
-      ctx.strokeStyle = "#d9b574";
+    function drawCornerTicks(x, y, w, h) {
+      var len = 16;
+      ctx.strokeStyle = INK.brass;
       ctx.lineWidth = 2.4;
-
       var corners = [
-        [x + 2, y + len, x + 2, y + 2, x + len, y + 2],
-        [x + w - len, y + 2, x + w - 2, y + 2, x + w - 2, y + len],
-        [x + 2, y + h - len, x + 2, y + h - 2, x + len, y + h - 2],
-        [x + w - len, y + h - 2, x + w - 2, y + h - 2, x + w - 2, y + h - len]
+        [x, y, 1, 1],
+        [x + w, y, -1, 1],
+        [x, y + h, 1, -1],
+        [x + w, y + h, -1, -1]
       ];
       for (var i = 0; i < corners.length; i++) {
         var c = corners[i];
         ctx.beginPath();
-        ctx.moveTo(c[0], c[1]);
-        ctx.lineTo(c[2], c[3]);
-        ctx.lineTo(c[4], c[5]);
+        ctx.moveTo(c[0] + c[2] * len, c[1]);
+        ctx.lineTo(c[0], c[1]);
+        ctx.lineTo(c[0], c[1] + c[3] * len);
+        ctx.stroke();
+      }
+    }
+
+    // --------------------------------------------------------------
+    // Pass 2: floor slabs.
+    // --------------------------------------------------------------
+    function paintFloors(state) {
+      var maze = state.maze;
+      var t = cam.tile;
+      for (var y = 0; y < maze.rows; y++) {
+        for (var x = 0; x < maze.cols; x++) {
+          if (maze.grid[y][x] !== 0) continue;
+          var p = tileToPx(x, y);
+          var decor = maze.decor[y][x];
+          var seen = maze.explored[y][x];
+          var base = (x + y) % 2 === 0 ? INK.floorA : INK.floorB;
+          var tone = clamp(0.5 + decor.tone * 0.22, 0, 1);
+          ctx.fillStyle = seen ? mixHex(base, "#1f4552", tone * 0.55) : "#0a1c26";
+          ctx.fillRect(p.x, p.y, t + 0.6, t + 0.6);
+          if (!seen) continue;
+
+          // Slab seams.
+          ctx.strokeStyle = INK.floorEdge;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(p.x + 0.5, p.y + 0.5, t - 1, t - 1);
+
+          if (decor.puddle) paintPuddle(p.x, p.y, t, decor, state.time);
+          if (decor.crack) paintCrack(x, y, p.x, p.y, t);
+          if (decor.moss > 0) paintMoss(x, y, p.x, p.y, t, decor.moss * 0.5, decor.mossCorner);
+        }
+      }
+    }
+
+    function paintPuddle(px, py, t, decor, time) {
+      var shimmer = 0.5 + 0.5 * Math.sin(time * 1.6 + decor.puddlePhase);
+      ctx.save();
+      ctx.globalAlpha = 0.16 + shimmer * 0.13;
+      ctx.fillStyle = "#7fd8cf";
+      ctx.beginPath();
+      ctx.ellipse(px + t * 0.5, py + t * 0.58, t * 0.34, t * 0.17, 0.15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 0.1 + shimmer * 0.12;
+      ctx.fillStyle = "#e8fff8";
+      ctx.beginPath();
+      ctx.ellipse(px + t * 0.42, py + t * 0.52, t * 0.16, t * 0.06, 0.15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function paintCrack(tx, ty, px, py, t) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(3, 10, 15, 0.5)";
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      var cx = px + t * (0.25 + tileHash(tx, ty, 3) * 0.5);
+      var cy = py + t * 0.2;
+      ctx.moveTo(cx, cy);
+      for (var i = 0; i < 3; i++) {
+        cx += (tileHash(tx, ty, 5 + i) - 0.5) * t * 0.42;
+        cy += t * 0.24;
+        ctx.lineTo(cx, cy);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function paintMoss(tx, ty, px, py, t, strength, corner) {
+      var anchors = [
+        [0.16, 0.16],
+        [0.84, 0.16],
+        [0.84, 0.84],
+        [0.16, 0.84]
+      ];
+      var a = anchors[corner % 4];
+      ctx.save();
+      for (var i = 0; i < 5; i++) {
+        var jx = (tileHash(tx, ty, 40 + i) - 0.5) * t * 0.3;
+        var jy = (tileHash(tx, ty, 60 + i) - 0.5) * t * 0.3;
+        ctx.globalAlpha = strength * (0.16 + tileHash(tx, ty, 80 + i) * 0.2);
+        ctx.fillStyle = i % 2 ? "#2e6b4f" : "#3f8a5f";
+        ctx.beginPath();
+        ctx.arc(px + t * a[0] + jx, py + t * a[1] + jy, t * (0.07 + tileHash(tx, ty, 90 + i) * 0.09), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // --------------------------------------------------------------
+    // Pass 3: walls. Each block gets a lit cap; blocks bordering open
+    // floor to the south also show a front face, giving the maze its
+    // shallow relief.
+    // --------------------------------------------------------------
+    function paintWalls(state) {
+      var maze = state.maze;
+      var t = cam.tile;
+      var lift = Math.max(3, t * 0.16);
+      for (var y = 0; y < maze.rows; y++) {
+        for (var x = 0; x < maze.cols; x++) {
+          if (maze.grid[y][x] !== 1) continue;
+          var p = tileToPx(x, y);
+          var decor = maze.decor[y][x];
+          var seen = maze.explored[y][x];
+          var glow = maze.pulseGlow[y][x];
+          var lamp = maze.light[y][x];
+
+          var southOpen = y + 1 < maze.rows && maze.grid[y + 1][x] === 0;
+          if (southOpen) {
+            var faceGrad = ctx.createLinearGradient(0, p.y + t - lift, 0, p.y + t + lift * 0.4);
+            faceGrad.addColorStop(0, seen ? INK.wallFace : "#08161f");
+            faceGrad.addColorStop(1, INK.wallFaceDark);
+            ctx.fillStyle = faceGrad;
+            ctx.fillRect(p.x, p.y + t - lift, t + 0.6, lift * 1.4);
+          }
+
+          var capTone = clamp(0.35 + decor.tone * 0.2 + lamp * 0.45 + glow * 0.3, 0, 1);
+          ctx.fillStyle = seen ? mixHex(INK.wallCap, INK.wallCapLit, capTone) : "#0d212c";
+          ctx.fillRect(p.x, p.y, t + 0.6, t - (southOpen ? lift : 0) + 0.6);
+
+          if (!seen) continue;
+          paintBrickCourses(x, y, p.x, p.y, t, decor.brickOffset);
+          if (decor.moss > 0) paintMoss(x, y, p.x, p.y, t, decor.moss, decor.mossCorner);
+          if (decor.rune) paintRune(p.x + t / 2, p.y + t / 2, t, state.time, lamp);
+        }
+      }
+    }
+
+    function paintBrickCourses(tx, ty, px, py, t, offset) {
+      ctx.save();
+      ctx.strokeStyle = INK.mortar;
+      ctx.lineWidth = 1;
+      var rows = 3;
+      for (var r = 1; r < rows; r++) {
+        var yy = py + (t / rows) * r;
+        ctx.beginPath();
+        ctx.moveTo(px, yy);
+        ctx.lineTo(px + t, yy);
+        ctx.stroke();
+      }
+      for (var r2 = 0; r2 < rows; r2++) {
+        var shift = (r2 % 2 === 0 ? offset : 1 - offset) * t;
+        var top = py + (t / rows) * r2;
+        ctx.beginPath();
+        ctx.moveTo(px + shift, top);
+        ctx.lineTo(px + shift, top + t / rows);
+        ctx.stroke();
+        if (tileHash(tx, ty, 120 + r2) > 0.55) {
+          var second = px + ((shift + t * 0.5) % t);
+          ctx.beginPath();
+          ctx.moveTo(second, top);
+          ctx.lineTo(second, top + t / rows);
+          ctx.stroke();
+        }
+      }
+      // A worn highlight along the cap's north edge.
+      ctx.strokeStyle = "rgba(190, 226, 220, 0.16)";
+      ctx.beginPath();
+      ctx.moveTo(px, py + 0.8);
+      ctx.lineTo(px + t, py + 0.8);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function paintRune(cx, cy, t, time, lamp) {
+      var pulse = 0.55 + 0.45 * Math.sin(time * 2.1 + cx * 0.05);
+      ctx.save();
+      ctx.globalAlpha = (0.25 + lamp * 0.6) * pulse;
+      ctx.strokeStyle = INK.gate;
+      ctx.lineWidth = Math.max(1.2, t * 0.045);
+      var r = t * 0.2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - r);
+      ctx.lineTo(cx, cy + r);
+      ctx.moveTo(cx - r * 0.7, cy - r * 0.35);
+      ctx.lineTo(cx + r * 0.7, cy - r * 0.35);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // --------------------------------------------------------------
+    // Pass 4: the exit gate and ember shards.
+    // --------------------------------------------------------------
+    function paintGate(state) {
+      var maze = state.maze;
+      var t = cam.tile;
+      var p = tileToPx(maze.exit.x, maze.exit.y);
+      var cx = p.x + t / 2;
+      var baseY = p.y + t * 0.94;
+      var archW = t * 0.78;
+      var archH = t * 1.02;
+      var open = state.gateOpen;
+      var known = maze.explored[maze.exit.y][maze.exit.x] || open;
+      if (!known) return;
+
+      ctx.save();
+      // Beacon column so the goal reads from across the hall.
+      if (open) {
+        var beam = ctx.createLinearGradient(0, p.y - t * 2.4, 0, baseY);
+        beam.addColorStop(0, "rgba(79, 232, 216, 0)");
+        beam.addColorStop(1, "rgba(79, 232, 216, 0.34)");
+        ctx.fillStyle = beam;
+        ctx.fillRect(cx - archW * 0.3, p.y - t * 2.4, archW * 0.6, t * 3.34);
+      }
+
+      // Stone arch frame.
+      ctx.fillStyle = "#24424e";
+      ctx.beginPath();
+      ctx.moveTo(cx - archW / 2, baseY);
+      ctx.lineTo(cx - archW / 2, baseY - archH * 0.55);
+      ctx.quadraticCurveTo(cx - archW / 2, baseY - archH, cx, baseY - archH);
+      ctx.quadraticCurveTo(cx + archW / 2, baseY - archH, cx + archW / 2, baseY - archH * 0.55);
+      ctx.lineTo(cx + archW / 2, baseY);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = open ? INK.gate : INK.brassDim;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Portal surface: swirling cyan when unsealed, barred stone when not.
+      var innerW = archW * 0.72;
+      var innerH = archH * 0.88;
+      ctx.beginPath();
+      ctx.moveTo(cx - innerW / 2, baseY);
+      ctx.lineTo(cx - innerW / 2, baseY - innerH * 0.55);
+      ctx.quadraticCurveTo(cx - innerW / 2, baseY - innerH, cx, baseY - innerH);
+      ctx.quadraticCurveTo(cx + innerW / 2, baseY - innerH, cx + innerW / 2, baseY - innerH * 0.55);
+      ctx.lineTo(cx + innerW / 2, baseY);
+      ctx.closePath();
+      if (open) {
+        var swirl = ctx.createRadialGradient(cx, baseY - innerH * 0.45, 2, cx, baseY - innerH * 0.45, innerH * 0.75);
+        swirl.addColorStop(0, "#d8fff6");
+        swirl.addColorStop(0.45, INK.gate);
+        swirl.addColorStop(1, INK.gateDeep);
+        ctx.fillStyle = swirl;
+        ctx.fill();
+        ctx.clip();
+        ctx.strokeStyle = "rgba(255,255,255,0.5)";
+        ctx.lineWidth = 1.6;
+        for (var i = 0; i < 3; i++) {
+          var rr = innerW * (0.16 + i * 0.13) + Math.sin(state.time * 2.4 + i * 1.7) * 2;
+          ctx.beginPath();
+          ctx.ellipse(cx, baseY - innerH * 0.45, rr, rr * 1.5, 0.35, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else {
+        ctx.fillStyle = "#10262f";
+        ctx.fill();
+        ctx.clip();
+        ctx.strokeStyle = "rgba(200, 164, 104, 0.75)";
+        ctx.lineWidth = Math.max(2, t * 0.07);
+        for (var b = -1; b <= 1; b++) {
+          ctx.beginPath();
+          ctx.moveTo(cx + b * innerW * 0.28, baseY);
+          ctx.lineTo(cx + b * innerW * 0.28, baseY - innerH);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.moveTo(cx - innerW / 2, baseY - innerH * 0.42);
+        ctx.lineTo(cx + innerW / 2, baseY - innerH * 0.42);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Keystone gem mirrors the seal state.
+      ctx.save();
+      diamondPath(ctx, cx, baseY - archH - t * 0.04, t * 0.11, t * 0.16);
+      ctx.fillStyle = open ? INK.gate : "#5c4a2c";
+      ctx.shadowColor = open ? INK.gate : "transparent";
+      ctx.shadowBlur = open ? 14 : 0;
+      ctx.fill();
+      ctx.restore();
+
+      if (!open) {
+        text(ctx, "SEALED", cx, baseY + t * 0.34, "700 " + Math.max(9, t * 0.3) + "px " + SANS, rgba(INK.brass, 0.9), "center");
+      }
+    }
+
+    function paintShards(state) {
+      var maze = state.maze;
+      var t = cam.tile;
+      for (var i = 0; i < maze.shards.length; i++) {
+        var sh = maze.shards[i];
+        if (sh.collected || !maze.explored[sh.y][sh.x]) continue;
+        var p = tileToPx(sh.x, sh.y);
+        var bob = Math.sin(state.time * 2.6 + sh.phase) * t * 0.06;
+        var cx = p.x + t / 2;
+        var cy = p.y + t / 2 + bob;
+
+        ctx.save();
+        var halo = ctx.createRadialGradient(cx, cy, 1, cx, cy, t * 0.85);
+        halo.addColorStop(0, "rgba(255, 184, 77, 0.5)");
+        halo.addColorStop(1, "rgba(255, 184, 77, 0)");
+        ctx.fillStyle = halo;
+        ctx.fillRect(cx - t * 0.85, cy - t * 0.85, t * 1.7, t * 1.7);
+
+        // Plinth ring on the floor beneath the shard.
+        ctx.strokeStyle = "rgba(255, 184, 77, 0.55)";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(cx, p.y + t * 0.82, t * 0.3, t * 0.11, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        diamondPath(ctx, cx, cy, t * 0.17, t * 0.27);
+        var body = ctx.createLinearGradient(cx, cy - t * 0.27, cx, cy + t * 0.27);
+        body.addColorStop(0, INK.emberCore);
+        body.addColorStop(0.5, INK.ember);
+        body.addColorStop(1, "#c96a1e");
+        ctx.fillStyle = body;
+        ctx.shadowColor = INK.ember;
+        ctx.shadowBlur = 16;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = "rgba(255, 243, 214, 0.85)";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(cx, cy - t * 0.27);
+        ctx.lineTo(cx, cy + t * 0.27);
+        ctx.strokeStyle = "rgba(160, 84, 20, 0.55)";
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // --------------------------------------------------------------
+    // Pass 5: route, ripples, bearer, particles.
+    // --------------------------------------------------------------
+    function paintRoute(state) {
+      if (!state.path || state.path.length === 0) return;
+      var t = cam.tile;
+      ctx.save();
+      for (var i = 0; i < state.path.length; i++) {
+        var node = state.path[i];
+        var p = tileToPx(node.x, node.y);
+        var fade = 1 - i / (state.path.length + 2);
+        ctx.globalAlpha = 0.25 + fade * 0.55;
+        ctx.fillStyle = INK.gate;
+        ctx.beginPath();
+        ctx.arc(p.x + t / 2, p.y + t / 2, Math.max(2.2, t * 0.09), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      var last = state.path[state.path.length - 1];
+      var lp = tileToPx(last.x, last.y);
+      ctx.globalAlpha = 0.9;
+      ctx.strokeStyle = INK.gate;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(lp.x + t / 2, lp.y + t / 2, t * 0.3 + Math.sin(state.time * 5) * 2, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function paintRipples(state) {
+      var t = cam.tile;
+      ctx.save();
+      for (var i = 0; i < state.ripples.length; i++) {
+        var rip = state.ripples[i];
+        var p = tileToPx(rip.x, rip.y);
+        ctx.globalAlpha = clamp(rip.alpha, 0, 1) * 0.6;
+        ctx.strokeStyle = "#9fe8dc";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(p.x + t / 2, p.y + t * 0.78, rip.radius * t, rip.radius * t * 0.42, 0, 0, Math.PI * 2);
         ctx.stroke();
       }
       ctx.restore();
     }
 
-    function drawBanner(vp, title, subtitle, timer, duration) {
-      var progress = 1 - timer / duration;
-      var alpha = 1;
-      if (progress < 0.14) alpha = progress / 0.14;
-      else if (progress > 0.8) alpha = (1 - progress) / 0.2;
-      alpha = Math.max(0, Math.min(1, alpha));
-
-      var bw = 540;
-      var bh = 62;
-      var bx = vp.x + (vp.w - bw) * 0.5;
-      var slide = progress < 0.14 ? (1 - progress / 0.14) * -18 : 0;
-      var by = vp.y + 20 + slide;
+    function paintBearer(state) {
+      var t = cam.tile;
+      var pl = state.player;
+      var p = tileToPx(pl.renderX, pl.renderY);
+      var cx = p.x + t / 2;
+      var bob = pl.moving ? Math.abs(Math.sin(state.time * 16)) * t * 0.05 : Math.sin(state.time * 2.2) * t * 0.02;
+      var feetY = p.y + t * 0.9 - bob;
+      var facing = pl.facingX !== 0 ? pl.facingX : 1;
 
       ctx.save();
-      ctx.globalAlpha = alpha;
+      // Ground shadow.
+      ctx.globalAlpha = 0.42;
+      ctx.fillStyle = "#02090f";
+      ctx.beginPath();
+      ctx.ellipse(cx, p.y + t * 0.92, t * 0.3, t * 0.11, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
 
-      roundRectPath(ctx, bx, by, bw, bh, 8);
-      var grad = ctx.createLinearGradient(bx, by, bx + bw, by);
-      grad.addColorStop(0, "rgba(7, 30, 38, 0.94)");
-      grad.addColorStop(0.5, "rgba(13, 56, 62, 0.96)");
-      grad.addColorStop(1, "rgba(7, 30, 38, 0.94)");
-      ctx.fillStyle = grad;
+      // Cloak: a tapered bell with a brass hem.
+      var cloakTop = feetY - t * 0.78;
+      var cloakGrad = ctx.createLinearGradient(cx, cloakTop, cx, feetY);
+      cloakGrad.addColorStop(0, "#2b5a66");
+      cloakGrad.addColorStop(1, "#12303c");
+      ctx.fillStyle = cloakGrad;
+      ctx.beginPath();
+      ctx.moveTo(cx, cloakTop);
+      ctx.quadraticCurveTo(cx + t * 0.34, feetY - t * 0.34, cx + t * 0.3, feetY);
+      ctx.quadraticCurveTo(cx, feetY + t * 0.07, cx - t * 0.3, feetY);
+      ctx.quadraticCurveTo(cx - t * 0.34, feetY - t * 0.34, cx, cloakTop);
+      ctx.fill();
+      ctx.strokeStyle = rgba(INK.brass, 0.65);
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(cx - t * 0.3, feetY - t * 0.03);
+      ctx.quadraticCurveTo(cx, feetY + t * 0.05, cx + t * 0.3, feetY - t * 0.03);
+      ctx.stroke();
+
+      // Hood and shadowed face.
+      ctx.fillStyle = "#1d4552";
+      ctx.beginPath();
+      ctx.arc(cx, cloakTop + t * 0.1, t * 0.21, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#08161f";
+      ctx.beginPath();
+      ctx.ellipse(cx + facing * t * 0.05, cloakTop + t * 0.13, t * 0.12, t * 0.14, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#ffd98a";
+      ctx.beginPath();
+      ctx.arc(cx + facing * t * 0.09, cloakTop + t * 0.11, Math.max(1.4, t * 0.035), 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.strokeStyle = "#5ef9e0";
-      ctx.lineWidth = 2;
+      // The lantern itself, swung toward the facing side.
+      var swing = Math.sin(state.time * (pl.moving ? 9 : 2.4)) * t * 0.05;
+      var lx = cx + facing * t * 0.42;
+      var ly = feetY - t * 0.42 + swing;
+      ctx.strokeStyle = "rgba(220, 190, 140, 0.8)";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(cx + facing * t * 0.2, feetY - t * 0.52);
+      ctx.lineTo(lx, ly - t * 0.16);
       ctx.stroke();
 
-      // Inner gold accent rule
-      roundRectPath(ctx, bx + 4, by + 4, bw - 8, bh - 8, 5);
-      ctx.strokeStyle = "rgba(226, 188, 120, 0.45)";
-      ctx.lineWidth = 1;
+      var flame = ctx.createRadialGradient(lx, ly, 1, lx, ly, t * 0.62);
+      flame.addColorStop(0, "rgba(255, 226, 160, 0.95)");
+      flame.addColorStop(0.35, "rgba(255, 184, 77, 0.55)");
+      flame.addColorStop(1, "rgba(255, 150, 50, 0)");
+      ctx.fillStyle = flame;
+      ctx.fillRect(lx - t * 0.62, ly - t * 0.62, t * 1.24, t * 1.24);
+
+      ctx.fillStyle = "#3a2c18";
+      roundRectPath(ctx, lx - t * 0.11, ly - t * 0.17, t * 0.22, t * 0.34, 3);
+      ctx.fill();
+      ctx.fillStyle = "#ffe9b0";
+      roundRectPath(ctx, lx - t * 0.07, ly - t * 0.12, t * 0.14, t * 0.24, 2);
+      ctx.fill();
+      ctx.strokeStyle = INK.brass;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(lx, ly - t * 0.19, t * 0.07, Math.PI, 0);
       ctx.stroke();
+      ctx.restore();
 
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = "700 18px Georgia, serif";
-      ctx.fillStyle = "#c8fff6";
-      ctx.fillText(title, bx + bw * 0.5, by + 23);
+      return { x: lx, y: ly };
+    }
 
-      ctx.font = "600 12px 'Trebuchet MS', 'Segoe UI', sans-serif";
-      ctx.fillStyle = "#ebd7b0";
-      ctx.fillText(subtitle, bx + bw * 0.5, by + 45);
-
+    function paintParticles(state) {
+      var t = cam.tile;
+      ctx.save();
+      for (var i = 0; i < state.particles.length; i++) {
+        var pt = state.particles[i];
+        var p = tileToPx(pt.x - 0.5, pt.y - 0.5);
+        var lifeT = clamp(pt.life / pt.maxLife, 0, 1);
+        ctx.globalAlpha = lifeT;
+        ctx.fillStyle = pt.color.replace("ALPHA", String(0.25 + lifeT * 0.75));
+        ctx.beginPath();
+        ctx.arc(p.x + t / 2, p.y + t / 2, pt.size * (0.5 + lifeT * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.restore();
     }
 
-    function drawParchmentMinimap(state) {
-      var mm = LAYOUT.minimap;
+    // --------------------------------------------------------------
+    // Pass 6: darkness with the lantern cut out of it. Explored but
+    // unlit tiles stay dimly readable; unexplored stone is swallowed.
+    // --------------------------------------------------------------
+    function paintDarkness(state, lanternPx) {
       var maze = state.maze;
-      var time = state.time;
+      var t = cam.tile;
+      shadeCtx.clearRect(0, 0, STAGE_W, STAGE_H);
+      shadeCtx.globalCompositeOperation = "source-over";
 
-      // Inset parchment chart frame
-      roundRectPath(ctx, mm.x, mm.y, mm.w, mm.h, 6);
-      ctx.fillStyle = "#efe4cd";
+      for (var y = 0; y < maze.rows; y++) {
+        for (var x = 0; x < maze.cols; x++) {
+          var p = tileToPx(x, y);
+          var lamp = maze.light[y][x];
+          var glow = maze.pulseGlow[y][x];
+          var seen = maze.explored[y][x];
+          var alpha;
+          if (!seen) alpha = 0.94;
+          else alpha = clamp(0.78 - lamp * 0.85 - glow * 0.5, 0.04, 0.8);
+          shadeCtx.fillStyle = "rgba(2, 10, 16, " + alpha + ")";
+          shadeCtx.fillRect(p.x - 0.5, p.y - 0.5, t + 1, t + 1);
+        }
+      }
+
+      // Punch the lantern's warm pool through the sheet.
+      shadeCtx.globalCompositeOperation = "destination-out";
+      var flicker = 1 + Math.sin(state.time * 11) * 0.02 + Math.sin(state.time * 23.7) * 0.015;
+      var radius = t * 4.1 * flicker;
+      var pool = shadeCtx.createRadialGradient(lanternPx.x, lanternPx.y, t * 0.4, lanternPx.x, lanternPx.y, radius);
+      pool.addColorStop(0, "rgba(0,0,0,0.92)");
+      pool.addColorStop(0.45, "rgba(0,0,0,0.55)");
+      pool.addColorStop(1, "rgba(0,0,0,0)");
+      shadeCtx.fillStyle = pool;
+      shadeCtx.fillRect(lanternPx.x - radius, lanternPx.y - radius, radius * 2, radius * 2);
+
+      // The open gate keeps a cyan breathing hole in the dark.
+      if (state.gateOpen) {
+        var gp = tileToPx(maze.exit.x, maze.exit.y);
+        var gr = t * 2.2;
+        var gatePool = shadeCtx.createRadialGradient(gp.x + t / 2, gp.y + t / 2, 2, gp.x + t / 2, gp.y + t / 2, gr);
+        gatePool.addColorStop(0, "rgba(0,0,0,0.75)");
+        gatePool.addColorStop(1, "rgba(0,0,0,0)");
+        shadeCtx.fillStyle = gatePool;
+        shadeCtx.fillRect(gp.x + t / 2 - gr, gp.y + t / 2 - gr, gr * 2, gr * 2);
+      }
+      shadeCtx.globalCompositeOperation = "source-over";
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
+      ctx.clip();
+      ctx.drawImage(shade, 0, 0);
+
+      // Warm tint inside the lantern pool, over the cut-out.
+      var warm = ctx.createRadialGradient(lanternPx.x, lanternPx.y, t * 0.3, lanternPx.x, lanternPx.y, radius);
+      warm.addColorStop(0, "rgba(255, 196, 110, 0.20)");
+      warm.addColorStop(0.6, "rgba(255, 170, 80, 0.07)");
+      warm.addColorStop(1, "rgba(255, 170, 80, 0)");
+      ctx.fillStyle = warm;
+      ctx.fillRect(lanternPx.x - radius, lanternPx.y - radius, radius * 2, radius * 2);
+
+      paintPulseWaves(state);
+      ctx.restore();
+    }
+
+    function paintPulseWaves(state) {
+      var t = cam.tile;
+      ctx.save();
+      for (var i = 0; i < state.pulseWaves.length; i++) {
+        var wave = state.pulseWaves[i];
+        var p = tileToPx(wave.x, wave.y);
+        var fade = 1 - wave.radius / wave.maxRadius;
+        ctx.globalAlpha = clamp(fade, 0, 1) * 0.85;
+        ctx.strokeStyle = INK.gate;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(p.x + t / 2, p.y + t / 2, wave.radius * t, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha *= 0.45;
+        ctx.lineWidth = 8;
+        ctx.beginPath();
+        ctx.arc(p.x + t / 2, p.y + t / 2, wave.radius * t * 0.96, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // --------------------------------------------------------------
+    // Pass 7a: the stat strip above the play field.
+    // --------------------------------------------------------------
+    function statChip(x, w, label, value, valueFill) {
+      roundRectPath(ctx, x, STRIP.y, w, STRIP.h, 8);
+      var grad = ctx.createLinearGradient(0, STRIP.y, 0, STRIP.y + STRIP.h);
+      grad.addColorStop(0, "#0e2a36");
+      grad.addColorStop(1, "#081c26");
+      ctx.fillStyle = grad;
       ctx.fill();
-      ctx.strokeStyle = "#5b442b";
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = INK.brassDim;
+      ctx.lineWidth = 1.2;
       ctx.stroke();
+      text(ctx, label, x + 14, STRIP.y + 22, "700 11px " + SANS, INK.muted);
+      text(ctx, value, x + 14, STRIP.y + 52, "700 24px " + SERIF, valueFill || INK.cream);
+    }
 
-      // Double hairline nautical border
-      roundRectPath(ctx, mm.x + 5, mm.y + 5, mm.w - 10, mm.h - 10, 4);
-      ctx.strokeStyle = "rgba(92, 68, 42, 0.42)";
+    function paintStatStrip(state) {
+      var maze = state.maze;
+      var level = root.LEVELS[state.levelIndex];
+      var charted = root.Maze.getExplorationPercent(maze);
+      var cells = [
+        { label: "DEPTH", value: level.id + " / " + root.LEVELS.length, w: 104 },
+        { label: "TIME", value: fmtClock(state.elapsed), w: 124 },
+        { label: "STEPS", value: String(state.steps), w: 104 },
+        { label: "EMBER SHARDS", value: state.collectedShards + " / " + maze.shards.length, w: 168, fill: INK.ember },
+        { label: "CHARTED", value: charted + "%", w: 124, fill: INK.gate },
+        { label: "REVEAL PULSE", value: state.pulsesLeft + " / " + level.pulses, w: 238, fill: INK.gate }
+      ];
+      var x = STRIP.x;
+      for (var i = 0; i < cells.length; i++) {
+        statChip(x, cells[i].w, cells[i].label, cells[i].value, cells[i].fill);
+        if (cells[i].label === "EMBER SHARDS") {
+          diamondPath(ctx, x + 24, STRIP.y + 44, 7, 10);
+          ctx.fillStyle = INK.ember;
+          ctx.fill();
+          text(ctx, cells[i].value, x + 42, STRIP.y + 52, "700 24px " + SERIF, INK.ember);
+        }
+        if (cells[i].label === "REVEAL PULSE") {
+          for (var d = 0; d < level.pulses; d++) {
+            ctx.beginPath();
+            ctx.arc(x + 104 + d * 26, STRIP.y + 44, 7, 0, Math.PI * 2);
+            ctx.fillStyle = d < state.pulsesLeft ? INK.gate : "rgba(120, 150, 148, 0.3)";
+            ctx.fill();
+          }
+        }
+        x += cells[i].w + 8;
+      }
+    }
+
+    // --------------------------------------------------------------
+    // Pass 7b: parchment sidebar with the filling-in chart.
+    // --------------------------------------------------------------
+    function parchmentPanel(box, radius) {
+      roundRectPath(ctx, box.x, box.y, box.w, box.h, radius || 10);
+      var grad = ctx.createLinearGradient(box.x, box.y, box.x + box.w, box.y + box.h);
+      grad.addColorStop(0, "#f0e3c6");
+      grad.addColorStop(0.55, INK.parchment);
+      grad.addColorStop(1, INK.parchmentShade);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = "rgba(122, 94, 52, 0.55)";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      roundRectPath(ctx, box.x + 5, box.y + 5, box.w - 10, box.h - 10, (radius || 10) - 3);
+      ctx.strokeStyle = "rgba(122, 94, 52, 0.28)";
       ctx.lineWidth = 1;
       ctx.stroke();
+    }
 
-      // Watermark compass rose in parchment background
-      drawCompassRose(mm.x + mm.w - 34, mm.y + mm.h - 32, 16, "rgba(104, 78, 48, 0.28)");
+    function paintSidebar(state) {
+      parchmentPanel(SIDE, 12);
+      var level = root.LEVELS[state.levelIndex];
+      var cx = SIDE.x + SIDE.w / 2;
 
-      // Subtle parchment chart latitude lines
-      ctx.strokeStyle = "rgba(116, 88, 54, 0.11)";
-      ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      for (var ly = mm.y + 34; ly < mm.y + mm.h - 16; ly += 32) {
-        ctx.moveTo(mm.x + 10, ly);
-        ctx.lineTo(mm.x + mm.w - 10, ly);
-      }
-      for (var lx = mm.x + 36; lx < mm.x + mm.w - 16; lx += 36) {
-        ctx.moveTo(lx, mm.y + 10);
-        ctx.lineTo(lx, mm.y + mm.h - 10);
-      }
+      text(ctx, "LANTERNDEEP", cx, SIDE.y + 44, "700 27px " + SERIF, INK.parchmentInk, "center");
+      text(
+        ctx,
+        "Depth " + level.roman + " · " + level.name,
+        cx,
+        SIDE.y + 72,
+        "700 16px " + SERIF,
+        "#0f5f5c",
+        "center"
+      );
+      text(ctx, level.subtitle, cx, SIDE.y + 92, "italic 13px " + SERIF, INK.parchmentSoft, "center");
+
+      paintChart(state);
+      paintObjective(state);
+      paintControlsCard(state);
+      paintSidebarButtons(state);
+    }
+
+    function paintChart(state) {
+      var maze = state.maze;
+      roundRectPath(ctx, MAP_BOX.x, MAP_BOX.y, MAP_BOX.w, MAP_BOX.h, 8);
+      ctx.fillStyle = "#f4ead2";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(122, 94, 52, 0.5)";
+      ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      // Calculate cell layout inside minimap
-      var pad = 16;
-      var topOffset = 18;
-      var availW = mm.w - pad * 2;
-      var availH = mm.h - pad - topOffset - 12;
-      var cell = Math.min(availW / maze.cols, availH / maze.rows);
-      var ox = mm.x + (mm.w - cell * maze.cols) * 0.5;
-      var oy = mm.y + topOffset + (availH - cell * maze.rows) * 0.5;
+      text(ctx, "PARCHMENT CHART", MAP_BOX.x + 14, MAP_BOX.y + 22, "700 11px " + SANS, INK.parchmentSoft);
+      text(ctx, "CLICK TO ROUTE", MAP_BOX.x + MAP_BOX.w - 14, MAP_BOX.y + 22, "700 11px " + SANS, "#0f7a72", "right");
 
-      // Minimap header strip
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      ctx.font = "700 10px 'Trebuchet MS', 'Segoe UI', sans-serif";
-      ctx.fillStyle = "#5c442a";
-      ctx.fillText("PARCHMENT CHART", mm.x + 13, mm.y + 15);
+      var chart = chartGeometry(maze);
+      // Faint survey grid under the ink.
+      ctx.save();
+      ctx.strokeStyle = "rgba(140, 112, 66, 0.16)";
+      ctx.lineWidth = 1;
+      for (var gx = 0; gx <= maze.cols; gx++) {
+        ctx.beginPath();
+        ctx.moveTo(chart.x + gx * chart.cell, chart.y);
+        ctx.lineTo(chart.x + gx * chart.cell, chart.y + chart.h);
+        ctx.stroke();
+      }
+      for (var gy = 0; gy <= maze.rows; gy++) {
+        ctx.beginPath();
+        ctx.moveTo(chart.x, chart.y + gy * chart.cell);
+        ctx.lineTo(chart.x + chart.w, chart.y + gy * chart.cell);
+        ctx.stroke();
+      }
+      ctx.restore();
 
-      ctx.textAlign = "right";
-      ctx.fillStyle = "#2b6c6b";
-      ctx.fillText("CLICK TO ROUTE", mm.x + mm.w - 13, mm.y + 15);
-
-      // Draw explored maze tiles onto parchment
+      // Inked walls appear as the lantern charts them; open floor is
+      // left as bare parchment so the route network reads at a glance.
       for (var y = 0; y < maze.rows; y++) {
         for (var x = 0; x < maze.cols; x++) {
           if (!maze.explored[y][x]) continue;
-          var cx = ox + x * cell;
-          var cy = oy + y * cell;
-
+          var px = chart.x + x * chart.cell;
+          var py = chart.y + y * chart.cell;
           if (maze.grid[y][x] === 1) {
-            ctx.fillStyle = "#3c2e20";
-            ctx.fillRect(cx, cy, cell + 0.5, cell + 0.5);
-          } else {
-            ctx.fillStyle = maze.pulseGlow[y][x] > 0.1
-              ? "rgba(44, 178, 166, 0.34)"
-              : "rgba(182, 164, 130, 0.56)";
-            ctx.fillRect(cx, cy, cell + 0.4, cell + 0.4);
+            ctx.fillStyle = "#43331f";
+            ctx.fillRect(px, py, chart.cell + 0.5, chart.cell + 0.5);
+          } else if (maze.pulseGlow[y][x] > 0.05) {
+            ctx.fillStyle = "rgba(79, 232, 216, " + maze.pulseGlow[y][x] * 0.35 + ")";
+            ctx.fillRect(px, py, chart.cell + 0.5, chart.cell + 0.5);
           }
         }
       }
 
-      // Draw auto-path preview on minimap
-      if (state.path.length > 0) {
-        ctx.strokeStyle = "#c46b14";
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.moveTo(
-          ox + (state.player.renderX + 0.5) * cell,
-          oy + (state.player.renderY + 0.5) * cell
-        );
-        for (var p = 0; p < state.path.length; p++) {
-          ctx.lineTo(
-            ox + (state.path[p].x + 0.5) * cell,
-            oy + (state.path[p].y + 0.5) * cell
-          );
-        }
-        ctx.stroke();
-      }
-
-      // Draw discovered Ember Shards on parchment chart
-      for (var s = 0; s < maze.shards.length; s++) {
-        var sh = maze.shards[s];
-        if (!sh.discovered) continue;
-        var sx = ox + (sh.x + 0.5) * cell;
-        var sy = oy + (sh.y + 0.5) * cell;
-
-        if (!sh.collected) {
-          var sr = Math.max(3.2, cell * 0.42);
-          ctx.fillStyle = "#e67c17";
-          ctx.strokeStyle = "#fff1c2";
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(sx, sy - sr);
-          ctx.lineTo(sx + sr * 0.82, sy);
-          ctx.lineTo(sx, sy + sr);
-          ctx.lineTo(sx - sr * 0.82, sy);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-        } else {
-          // Collected shard marked with delicate ink cross
-          ctx.strokeStyle = "rgba(116, 86, 52, 0.55)";
-          ctx.lineWidth = 1.2;
-          ctx.beginPath();
-          ctx.moveTo(sx - 2.5, sy - 2.5);
-          ctx.lineTo(sx + 2.5, sy + 2.5);
-          ctx.moveTo(sx + 2.5, sy - 2.5);
-          ctx.lineTo(sx - 2.5, sy + 2.5);
-          ctx.stroke();
-        }
-      }
-
-      // Exit Gate Marker — ALWAYS clearly marked on the parchment chart
-      var ex = ox + (maze.exit.x + 0.5) * cell;
-      var ey = oy + (maze.exit.y + 0.5) * cell;
-      var pulse = 0.5 + 0.5 * Math.sin(time * (state.gateOpen ? 5.5 : 2.2));
-      var exitR = Math.max(4.5, cell * 0.52);
-
-      if (state.gateOpen) {
-        ctx.strokeStyle = "rgba(16, 178, 166, " + (0.45 + pulse * 0.5).toFixed(3) + ")";
+      // Exit seal marker once charted (always once the gate opens).
+      if (maze.explored[maze.exit.y][maze.exit.x] || state.gateOpen) {
+        var ex = chart.x + (maze.exit.x + 0.5) * chart.cell;
+        var ey = chart.y + (maze.exit.y + 0.5) * chart.cell;
+        ctx.save();
+        ctx.strokeStyle = "#0b8a7e";
         ctx.lineWidth = 2;
+        ctx.setLineDash([3, 3]);
         ctx.beginPath();
-        ctx.arc(ex, ey, exitR + 3 + pulse * 3.5, 0, Math.PI * 2);
-        ctx.stroke();
-
-        ctx.fillStyle = "#18d4be";
-        ctx.strokeStyle = "#08484c";
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(ex, ey, exitR, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      } else {
-        ctx.strokeStyle = "#1b8e8c";
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([2.5, 2]);
-        ctx.beginPath();
-        ctx.arc(ex, ey, exitR + 2, 0, Math.PI * 2);
+        ctx.arc(ex, ey, chart.cell * 0.52, 0, Math.PI * 2);
         ctx.stroke();
         ctx.setLineDash([]);
-
-        ctx.fillStyle = "#269e9c";
+        ctx.fillStyle = "#0b8a7e";
         ctx.beginPath();
-        ctx.arc(ex, ey, exitR * 0.65, 0, Math.PI * 2);
+        ctx.arc(ex, ey, Math.max(2.4, chart.cell * 0.2), 0, Math.PI * 2);
         ctx.fill();
+        ctx.restore();
       }
 
-      // Player lantern dot on parchment chart
-      var px = ox + (state.player.renderX + 0.5) * cell;
-      var py = oy + (state.player.renderY + 0.5) * cell;
-
-      ctx.fillStyle = "rgba(245, 162, 42, 0.35)";
-      ctx.beginPath();
-      ctx.arc(px, py, Math.max(6.5, cell * 0.72), 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = "#ffb838";
-      ctx.strokeStyle = "#4d2b0c";
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.arc(px, py, Math.max(3.6, cell * 0.38), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // Legend strip at bottom of minimap
-      var ly2 = mm.y + mm.h - 12;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      ctx.font = "600 9.5px 'Trebuchet MS', 'Segoe UI', sans-serif";
-
-      ctx.fillStyle = "#d98c16";
-      ctx.beginPath();
-      ctx.arc(mm.x + 16, ly2, 3.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = "#523d26";
-      ctx.fillText("You", mm.x + 23, ly2);
-
-      ctx.fillStyle = "#e67c17";
-      ctx.fillRect(mm.x + 54, ly2 - 3, 6, 6);
-      ctx.fillStyle = "#523d26";
-      ctx.fillText("Shard", mm.x + 64, ly2);
-
-      ctx.fillStyle = "#18b5a6";
-      ctx.beginPath();
-      ctx.arc(mm.x + 109, ly2, 3.8, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = "#523d26";
-      ctx.fillText(state.gateOpen ? "Exit Open" : "Exit Seal", mm.x + 117, ly2);
-    }
-
-    function drawSidebarButton(rect, label, active, hovered, accentType) {
-      ctx.save();
-      roundRectPath(ctx, rect.x, rect.y, rect.w, rect.h, 6);
-
-      if (accentType === "pulse") {
-        if (active) {
-          var g = ctx.createLinearGradient(rect.x, rect.y, rect.x, rect.y + rect.h);
-          g.addColorStop(0, hovered ? "#1c6a72" : "#14535c");
-          g.addColorStop(1, "#0b363e");
-          ctx.fillStyle = g;
-        } else {
-          ctx.fillStyle = "rgba(86, 76, 62, 0.25)";
-        }
+      // Discovered, uncollected shards as ember diamonds.
+      for (var i = 0; i < maze.shards.length; i++) {
+        var sh = maze.shards[i];
+        if (sh.collected || !sh.discovered) continue;
+        var sx = chart.x + (sh.x + 0.5) * chart.cell;
+        var sy = chart.y + (sh.y + 0.5) * chart.cell;
+        diamondPath(ctx, sx, sy, chart.cell * 0.3, chart.cell * 0.42);
+        ctx.fillStyle = "#e07f1f";
         ctx.fill();
-        ctx.strokeStyle = active ? "#46ebd2" : "rgba(92, 74, 52, 0.35)";
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#8a4d10";
+        ctx.lineWidth = 1;
         ctx.stroke();
-
-        ctx.fillStyle = active ? "#d8fff8" : "#7c6b56";
-      } else {
-        ctx.fillStyle = hovered ? "rgba(90, 66, 38, 0.22)" : "rgba(90, 66, 38, 0.12)";
-        ctx.fill();
-        ctx.strokeStyle = hovered ? "#4b351e" : "rgba(92, 68, 42, 0.48)";
-        ctx.lineWidth = 1.3;
-        ctx.stroke();
-
-        ctx.fillStyle = "#3c2a18";
       }
 
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = "700 12px 'Trebuchet MS', 'Segoe UI', sans-serif";
-      ctx.fillText(label, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5 + 0.5);
-      ctx.restore();
-    }
-
-    function drawSidebar(state) {
-      var sb = LAYOUT.sidebar;
-      var maze = state.maze;
-
+      // The bearer: amber dot with a soft ring.
+      var bx = chart.x + (state.player.renderX + 0.5) * chart.cell;
+      var by = chart.y + (state.player.renderY + 0.5) * chart.cell;
       ctx.save();
-      roundRectPath(ctx, sb.x, sb.y, sb.w, sb.h, 10);
-      ctx.clip();
-      ctx.drawImage(sidebarParchment, sb.x, sb.y);
-      ctx.restore();
-
-      // Outer antique ink & gold frame
-      roundRectPath(ctx, sb.x, sb.y, sb.w, sb.h, 10);
-      ctx.strokeStyle = "#8a6a3f";
+      ctx.strokeStyle = "rgba(224, 127, 31, 0.55)";
       ctx.lineWidth = 2;
-      ctx.stroke();
-
-      roundRectPath(ctx, sb.x + 6, sb.y + 6, sb.w - 12, sb.h - 12, 7);
-      ctx.strokeStyle = "rgba(84, 58, 32, 0.35)";
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      // Sidebar Title Header
-      ctx.textAlign = "center";
-      ctx.textBaseline = "alphabetic";
-      ctx.font = "700 22px Georgia, serif";
-      ctx.fillStyle = "#2b1e12";
-      ctx.fillText("LANTERNDEEP", sb.x + sb.w * 0.5, sb.y + 39);
-
-      // Decorative rule beneath title
-      ctx.strokeStyle = "rgba(92, 66, 38, 0.45)";
-      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(sb.x + 34, sb.y + 49);
-      ctx.lineTo(sb.x + sb.w - 34, sb.y + 49);
+      ctx.arc(bx, by, chart.cell * 0.62 + Math.sin(state.time * 4) * 1.4, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = "#f59b23";
+      ctx.beginPath();
+      ctx.arc(bx, by, Math.max(3, chart.cell * 0.34), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#7a4a0e";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.restore();
+
+      paintCompass(MAP_BOX.x + MAP_BOX.w - 34, MAP_BOX.y + MAP_BOX.h - 40, 15);
+
+      // Legend row.
+      var ly = MAP_BOX.y + MAP_BOX.h - 14;
+      var lx = MAP_BOX.x + 14;
+      ctx.fillStyle = "#f59b23";
+      ctx.beginPath();
+      ctx.arc(lx + 4, ly - 4, 4, 0, Math.PI * 2);
+      ctx.fill();
+      text(ctx, "You", lx + 14, ly, "12px " + SANS, INK.parchmentInk);
+      diamondPath(ctx, lx + 62, ly - 4, 4.5, 6.5);
+      ctx.fillStyle = "#e07f1f";
+      ctx.fill();
+      text(ctx, "Shard", lx + 72, ly, "12px " + SANS, INK.parchmentInk);
+      ctx.fillStyle = "#0b8a7e";
+      ctx.beginPath();
+      ctx.arc(lx + 122, ly - 4, 4, 0, Math.PI * 2);
+      ctx.fill();
+      text(ctx, "Exit Seal", lx + 132, ly, "12px " + SANS, INK.parchmentInk);
+    }
+
+    function paintCompass(cx, cy, r) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(109, 88, 54, 0.7)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+      for (var i = 0; i < 4; i++) {
+        var ang = (i * Math.PI) / 2 - Math.PI / 2;
+        var tipX = cx + Math.cos(ang) * r;
+        var tipY = cy + Math.sin(ang) * r;
+        var side = ang + Math.PI / 2;
+        ctx.fillStyle = i === 0 ? "#0f7a72" : "rgba(109, 88, 54, 0.75)";
+        ctx.beginPath();
+        ctx.moveTo(tipX, tipY);
+        ctx.lineTo(cx + Math.cos(side) * r * 0.22, cy + Math.sin(side) * r * 0.22);
+        ctx.lineTo(cx - Math.cos(side) * r * 0.22, cy - Math.sin(side) * r * 0.22);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function paintObjective(state) {
+      var maze = state.maze;
+      roundRectPath(ctx, GOAL_BOX.x, GOAL_BOX.y, GOAL_BOX.w, GOAL_BOX.h, 8);
+      ctx.fillStyle = "rgba(255, 250, 236, 0.55)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(122, 94, 52, 0.4)";
+      ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      ctx.font = "700 14px Georgia, serif";
-      ctx.fillStyle = "#16545c";
-      ctx.fillText(
-        "Depth " + maze.level.roman + " · " + maze.level.name,
-        sb.x + sb.w * 0.5,
-        sb.y + 71
+      text(ctx, "EXPEDITION OBJECTIVE", GOAL_BOX.x + 14, GOAL_BOX.y + 24, "700 11px " + SANS, INK.parchmentSoft);
+
+      var remaining = maze.shards.length - state.collectedShards;
+      var badge = state.gateOpen ? "GATE OPEN" : "GATE SEALED";
+      ctx.font = "700 10px " + SANS;
+      var badgeW = ctx.measureText(badge).width + 18;
+      roundRectPath(ctx, GOAL_BOX.x + GOAL_BOX.w - badgeW - 12, GOAL_BOX.y + 10, badgeW, 20, 10);
+      ctx.fillStyle = state.gateOpen ? "#0b8a7e" : "#e4cf9f";
+      ctx.fill();
+      text(
+        ctx,
+        badge,
+        GOAL_BOX.x + GOAL_BOX.w - badgeW / 2 - 12,
+        GOAL_BOX.y + 24,
+        "700 10px " + SANS,
+        state.gateOpen ? "#eafffa" : "#7a5a24",
+        "center"
       );
 
-      ctx.font = "italic 12px Georgia, serif";
-      ctx.fillStyle = "#5c462e";
-      ctx.fillText(maze.level.subtitle, sb.x + sb.w * 0.5, sb.y + 89);
-
-      // Parchment Minimap
-      drawParchmentMinimap(state);
-
-      // Objective & Shard Slot Card
-      var obj = LAYOUT.objectiveCard;
-      roundRectPath(ctx, obj.x, obj.y, obj.w, obj.h, 6);
-      ctx.fillStyle = "rgba(255, 248, 232, 0.55)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(96, 70, 42, 0.42)";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-
-      ctx.textAlign = "left";
-      ctx.textBaseline = "top";
-      ctx.font = "700 11px 'Trebuchet MS', 'Segoe UI', sans-serif";
-      ctx.fillStyle = "#5c442a";
-      ctx.fillText("EXPEDITION OBJECTIVE", obj.x + 14, obj.y + 12);
-
-      // Status pill
-      var badgeW = 94;
-      roundRectPath(ctx, obj.x + obj.w - badgeW - 12, obj.y + 9, badgeW, 20, 4);
-      ctx.fillStyle = state.gateOpen ? "#125c61" : "rgba(154, 92, 26, 0.16)";
-      ctx.fill();
-      ctx.strokeStyle = state.gateOpen ? "#3be6cf" : "rgba(154, 92, 26, 0.55)";
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = "700 9.5px 'Trebuchet MS', 'Segoe UI', sans-serif";
-      ctx.fillStyle = state.gateOpen ? "#d4fff8" : "#8b4b10";
-      ctx.fillText(state.gateOpen ? "GATE OPEN" : "GATE SEALED", obj.x + obj.w - badgeW * 0.5 - 12, obj.y + 19.5);
-
-      ctx.textAlign = "left";
-      ctx.textBaseline = "top";
-      ctx.font = "13px Georgia, serif";
-      ctx.fillStyle = "#2c1f13";
-      if (state.gateOpen) {
-        ctx.fillText("All Ember Shards recovered!", obj.x + 14, obj.y + 39);
-        ctx.fillStyle = "#145d63";
-        ctx.font = "700 13px Georgia, serif";
-        ctx.fillText("Proceed to the glowing Cyan Gate.", obj.x + 14, obj.y + 59);
-      } else {
-        var rem = maze.shards.length - state.collectedShards;
-        ctx.fillText(
-          "Search dead ends for " + rem + " more Ember",
-          obj.x + 14,
-          obj.y + 39
-        );
-        ctx.fillText(
-          (rem === 1 ? "Shard" : "Shards") + " to unseal the Cyan Exit Gate.",
-          obj.x + 14,
-          obj.y + 58
-        );
+      var message = state.gateOpen
+        ? "The Cyan Exit Gate stands open. Follow the beacon and step through the portal."
+        : "Search dead ends for " + remaining + " more Ember Shard" + (remaining === 1 ? "" : "s") +
+          " to unseal the Cyan Exit Gate.";
+      ctx.font = "14px " + SERIF;
+      var lines = wrapLines(ctx, message, GOAL_BOX.w - 28);
+      for (var i = 0; i < lines.length; i++) {
+        text(ctx, lines[i], GOAL_BOX.x + 14, GOAL_BOX.y + 50 + i * 19, "14px " + SERIF, INK.parchmentInk);
       }
 
-      // Visual Ember Shard slots
-      var total = maze.shards.length;
-      var slotSpacing = Math.min(32, (obj.w - 32) / Math.max(1, total));
-      var slotsWidth = (total - 1) * slotSpacing;
-      var startSlotX = obj.x + obj.w * 0.5 - slotsWidth * 0.5;
-      var slotY = obj.y + 106;
-
-      for (var i = 0; i < total; i++) {
-        drawEmberIcon(startSlotX + i * slotSpacing, slotY, 9.5, i < state.collectedShards);
+      // Shard pips + progress bar.
+      var pipY = GOAL_BOX.y + GOAL_BOX.h - 46;
+      var pipGap = 34;
+      var pipStart = GOAL_BOX.x + GOAL_BOX.w / 2 - ((maze.shards.length - 1) * pipGap) / 2;
+      for (var s = 0; s < maze.shards.length; s++) {
+        var lit = s < state.collectedShards;
+        diamondPath(ctx, pipStart + s * pipGap, pipY, 8, 12);
+        if (lit) {
+          ctx.save();
+          ctx.shadowColor = INK.ember;
+          ctx.shadowBlur = 10;
+          ctx.fillStyle = INK.ember;
+          ctx.fill();
+          ctx.restore();
+        } else {
+          ctx.strokeStyle = "rgba(109, 88, 54, 0.6)";
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }
       }
-
-      // Thin progress bar underneath
-      var barX = obj.x + 16;
-      var barY = obj.y + 136;
-      var barW = obj.w - 32;
-      var pct = total > 0 ? state.collectedShards / total : 0;
-
-      roundRectPath(ctx, barX, barY, barW, 8, 4);
-      ctx.fillStyle = "rgba(82, 60, 36, 0.18)";
+      var barX = GOAL_BOX.x + 14;
+      var barW = GOAL_BOX.w - 28;
+      roundRectPath(ctx, barX, GOAL_BOX.y + GOAL_BOX.h - 22, barW, 7, 3.5);
+      ctx.fillStyle = "rgba(122, 94, 52, 0.25)";
       ctx.fill();
-
-      if (pct > 0) {
-        roundRectPath(ctx, barX, barY, Math.max(8, barW * pct), 8, 4);
-        ctx.fillStyle = state.gateOpen ? "#22bfa9" : "#df8b28";
+      var frac = maze.shards.length ? state.collectedShards / maze.shards.length : 0;
+      if (frac > 0) {
+        roundRectPath(ctx, barX, GOAL_BOX.y + GOAL_BOX.h - 22, Math.max(7, barW * frac), 7, 3.5);
+        ctx.fillStyle = state.gateOpen ? "#0b8a7e" : "#e07f1f";
         ctx.fill();
       }
+    }
 
-      // Controls & Quick Actions Card
-      var ctrl = LAYOUT.controlsCard;
-      roundRectPath(ctx, ctrl.x, ctrl.y, ctrl.w, ctrl.h, 6);
-      ctx.fillStyle = "rgba(255, 248, 232, 0.52)";
+    function paintControlsCard(state) {
+      roundRectPath(ctx, KEYS_BOX.x, KEYS_BOX.y, KEYS_BOX.w, KEYS_BOX.h, 8);
+      ctx.fillStyle = "rgba(255, 250, 236, 0.55)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(96, 70, 42, 0.42)";
+      ctx.strokeStyle = "rgba(122, 94, 52, 0.4)";
       ctx.lineWidth = 1.2;
       ctx.stroke();
-
-      ctx.textAlign = "left";
-      ctx.textBaseline = "top";
-      ctx.font = "700 11px 'Trebuchet MS', 'Segoe UI', sans-serif";
-      ctx.fillStyle = "#5c442a";
-      ctx.fillText("NAVIGATOR CONTROLS", ctrl.x + 14, ctrl.y + 12);
+      text(ctx, "NAVIGATOR CONTROLS", KEYS_BOX.x + 14, KEYS_BOX.y + 24, "700 11px " + SANS, INK.parchmentSoft);
 
       var rows = [
         ["WASD / Arrows", "Walk corridors"],
@@ -1480,433 +1165,341 @@
         ["Space", "Reveal Pulse (pierce walls)"],
         ["R / M", "Restart depth / Mute"]
       ];
-
-      for (var r = 0; r < rows.length; r++) {
-        var ry = ctrl.y + 36 + r * 26;
-        roundRectPath(ctx, ctrl.x + 12, ry, 96, 20, 4);
-        ctx.fillStyle = "rgba(58, 42, 26, 0.12)";
+      for (var i = 0; i < rows.length; i++) {
+        var ry = KEYS_BOX.y + 40 + i * 27;
+        roundRectPath(ctx, KEYS_BOX.x + 14, ry - 15, 104, 21, 5);
+        ctx.fillStyle = "#efe2c4";
         ctx.fill();
-        ctx.strokeStyle = "rgba(76, 54, 32, 0.35)";
+        ctx.strokeStyle = "rgba(122, 94, 52, 0.45)";
         ctx.lineWidth = 1;
         ctx.stroke();
-
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.font = "700 10.5px 'Trebuchet MS', 'Segoe UI', sans-serif";
-        ctx.fillStyle = "#362516";
-        ctx.fillText(rows[r][0], ctrl.x + 60, ry + 10.5);
-
-        ctx.textAlign = "left";
-        ctx.font = "12px Georgia, serif";
-        ctx.fillStyle = "#412f1d";
-        ctx.fillText(rows[r][1], ctrl.x + 116, ry + 10.5);
+        text(ctx, rows[i][0], KEYS_BOX.x + 66, ry, "700 11.5px " + SANS, INK.parchmentInk, "center");
+        text(ctx, rows[i][1], KEYS_BOX.x + 128, ry, "13px " + SERIF, INK.parchmentInk);
       }
-
-      // Interactive Quick Buttons
-      var btns = LAYOUT.buttons;
-      drawSidebarButton(
-        btns.pulse,
-        "PULSE (" + state.pulsesLeft + ")",
-        state.pulsesLeft > 0,
-        state.hoverButton === "pulse",
-        "pulse"
-      );
-      drawSidebarButton(
-        btns.restart,
-        "R",
-        true,
-        state.hoverButton === "restart",
-        "parchment"
-      );
-      drawSidebarButton(
-        btns.mute,
-        Lanterndeep.Audio.isMuted() ? "MUTED" : "SFX",
-        true,
-        state.hoverButton === "mute",
-        "parchment"
-      );
     }
 
-    function drawTitleOverlay(state) {
-      var time = state.time;
-
-      ctx.save();
-      // Deep atmospheric translucent shroud over live softly lit maze
-      var shroud = ctx.createRadialGradient(WIDTH * 0.5, HEIGHT * 0.45, 60, WIDTH * 0.5, HEIGHT * 0.5, 760);
-      shroud.addColorStop(0, "rgba(6, 22, 31, 0.72)");
-      shroud.addColorStop(1, "rgba(2, 9, 14, 0.91)");
-      ctx.fillStyle = shroud;
-      ctx.fillRect(0, 0, WIDTH, HEIGHT);
-
-      // Drifting bioluminescent & ember motes
-      for (var i = 0; i < 24; i++) {
-        var mx = ((i * 197 + time * (12 + (i % 5) * 4)) % (WIDTH + 40)) - 20;
-        var my = ((i * 131 - time * (9 + (i % 3) * 5)) % HEIGHT + HEIGHT) % HEIGHT;
-        var isCyan = i % 2 === 0;
-        ctx.fillStyle = isCyan ? "rgba(74, 244, 220, 0.34)" : "rgba(255, 186, 78, 0.36)";
-        ctx.beginPath();
-        ctx.arc(mx, my, 1.8 + (i % 3) * 0.9, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Central parchment & deep-sea medallion card
-      var cw = 660;
-      var ch = 500;
-      var cx = (WIDTH - cw) * 0.5;
-      var cy = (HEIGHT - ch) * 0.5;
-
-      ctx.save();
-      roundRectPath(ctx, cx, cy, cw, ch, 14);
-      ctx.clip();
-      ctx.drawImage(modalParchment, cx, cy, cw, ch);
-      ctx.restore();
-
-      roundRectPath(ctx, cx, cy, cw, ch, 14);
-      ctx.strokeStyle = "#d9b676";
-      ctx.lineWidth = 3;
-      ctx.stroke();
-
-      roundRectPath(ctx, cx + 10, cy + 10, cw - 20, ch - 20, 9);
-      ctx.strokeStyle = "rgba(86, 62, 36, 0.42)";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-
-      // Compass emblem above title
-      drawCompassRose(WIDTH * 0.5, cy + 56, 22, "#195c63");
-
-      // Title
-      ctx.textAlign = "center";
-      ctx.textBaseline = "alphabetic";
-      ctx.font = "700 48px Georgia, serif";
-      ctx.fillStyle = "#1f150c";
-      ctx.fillText("LANTERNDEEP", WIDTH * 0.5, cy + 132);
-
-      ctx.font = "italic 700 20px Georgia, serif";
-      ctx.fillStyle = "#165c63";
-      ctx.fillText("The Sunken Maze", WIDTH * 0.5, cy + 162);
-
-      // Ornate divider
-      ctx.strokeStyle = "rgba(104, 76, 44, 0.5)";
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(cx + 90, cy + 182);
-      ctx.lineTo(cx + cw - 90, cy + 182);
-      ctx.stroke();
-
-      // Premise copy
-      ctx.font = "15.5px Georgia, serif";
-      ctx.fillStyle = "#362717";
-      ctx.fillText(
-        "Descend as a Lantern Night-Walker across five drowned stone labyrinths.",
-        WIDTH * 0.5,
-        cy + 214
-      );
-      ctx.fillText(
-        "Recover every Ember Shard hidden in dead ends to unseal the Cyan Exit Gate.",
-        WIDTH * 0.5,
-        cy + 238
-      );
-
-      // Three visual pillar cards
-      var pillars = [
-        { title: "Ember Shards", desc: "Hidden in dead ends", type: "ember" },
-        { title: "Reveal Pulse", desc: "Space pierces stone", type: "pulse" },
-        { title: "Cyan Exit Gate", desc: "Unseals when all lit", type: "exit" }
-      ];
-
-      var pw = 178;
-      var ph = 110;
-      var pGap = 18;
-      var pStart = cx + (cw - (pw * 3 + pGap * 2)) * 0.5;
-      var py = cy + 266;
-
-      for (var k = 0; k < pillars.length; k++) {
-        var px = pStart + k * (pw + pGap);
-        roundRectPath(ctx, px, py, pw, ph, 8);
-        ctx.fillStyle = "rgba(14, 38, 48, 0.9)";
-        ctx.fill();
-        ctx.strokeStyle = "rgba(216, 180, 118, 0.5)";
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-
-        var icx = px + pw * 0.5;
-        var icy = py + 34;
-        if (pillars[k].type === "ember") {
-          drawEmberIcon(icx, icy, 12, true);
-        } else if (pillars[k].type === "pulse") {
-          ctx.strokeStyle = "#52f4dc";
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.arc(icx, icy, 14, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.arc(icx, icy, 7, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.fillStyle = "#c8fff7";
-          ctx.beginPath();
-          ctx.arc(icx, icy, 2.8, 0, Math.PI * 2);
-          ctx.fill();
-        } else {
-          ctx.strokeStyle = "#5ef8e0";
-          ctx.lineWidth = 2.4;
-          ctx.beginPath();
-          ctx.arc(icx, icy + 2, 11, Math.PI, 0, false);
-          ctx.lineTo(icx + 11, icy + 13);
-          ctx.moveTo(icx - 11, icy + 2);
-          ctx.lineTo(icx - 11, icy + 13);
-          ctx.stroke();
-          ctx.fillStyle = "rgba(74, 245, 222, 0.38)";
-          ctx.beginPath();
-          ctx.arc(icx, icy + 4, 8, 0, Math.PI * 2);
-          ctx.fill();
-        }
-
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.font = "700 14px Georgia, serif";
-        ctx.fillStyle = "#f2e4c8";
-        ctx.fillText(pillars[k].title, icx, py + 72);
-
-        ctx.font = "12px 'Trebuchet MS', 'Segoe UI', sans-serif";
-        ctx.fillStyle = "#9ad2cc";
-        ctx.fillText(pillars[k].desc, icx, py + 92);
-      }
-
-      // Controls strip
-      ctx.textAlign = "center";
-      ctx.font = "600 12.5px 'Trebuchet MS', 'Segoe UI', sans-serif";
-      ctx.fillStyle = "#523d26";
-      ctx.fillText(
-        "WASD / Arrows: Move   •   Click: Auto-Path   •   Space: Reveal Pulse   •   R: Restart   •   M: Mute",
-        WIDTH * 0.5,
-        cy + 404
-      );
-
-      // Start CTA button
-      var btn = LAYOUT.buttons.startAction;
-      var hover = state.hoverButton === "startAction";
-      roundRectPath(ctx, btn.x, btn.y, btn.w, btn.h, 8);
-      var bGrad = ctx.createLinearGradient(btn.x, btn.y, btn.x, btn.y + btn.h);
-      bGrad.addColorStop(0, hover ? "#1f787e" : "#155e66");
-      bGrad.addColorStop(1, hover ? "#0f4b52" : "#0b3940");
-      ctx.fillStyle = bGrad;
-      ctx.fill();
-      ctx.strokeStyle = hover ? "#82fff0" : "#4ee8d2";
-      ctx.lineWidth = 2.2;
-      ctx.stroke();
-
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = "700 18px Georgia, serif";
-      ctx.fillStyle = "#f4fffd";
-      ctx.fillText("DESCEND INTO THE MAZE", btn.x + btn.w * 0.5, btn.y + btn.h * 0.5 + 1);
-
-      ctx.restore();
-    }
-
-    function computeRank(exploredPct, elapsed, level) {
-      var targetTime = 24 + level.id * 22;
-      if (exploredPct >= 80 && elapsed <= targetTime * 1.45) {
-        return { grade: "S", title: "Abyssal Cartographer" };
-      }
-      if (elapsed <= targetTime * 1.65 || exploredPct >= 70) {
-        return { grade: "A", title: "Master Lantern-Bearer" };
-      }
-      return { grade: "B", title: "Tidewalker Navigator" };
-    }
-
-    function drawSummaryOverlay(state) {
-      var isVictory = state.mode === "VICTORY";
-      var maze = state.maze;
-      var exploredPct = Lanterndeep.Maze.getExplorationPercent(maze);
-      var rank = computeRank(exploredPct, state.elapsed, maze.level);
-
-      ctx.save();
-      ctx.fillStyle = "rgba(3, 12, 18, 0.78)";
-      ctx.fillRect(0, 0, WIDTH, HEIGHT);
-
-      var cw = 620;
-      var ch = 468;
-      var cx = (WIDTH - cw) * 0.5;
-      var cy = (HEIGHT - ch) * 0.5;
-
-      ctx.save();
-      roundRectPath(ctx, cx, cy, cw, ch, 14);
-      ctx.clip();
-      ctx.drawImage(modalParchment, cx, cy, cw, ch);
-      ctx.restore();
-
-      roundRectPath(ctx, cx, cy, cw, ch, 14);
-      ctx.strokeStyle = isVictory ? "#56f2dc" : "#d9b676";
-      ctx.lineWidth = 3;
-      ctx.stroke();
-
-      roundRectPath(ctx, cx + 10, cy + 10, cw - 20, ch - 20, 9);
-      ctx.strokeStyle = "rgba(86, 62, 36, 0.42)";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-
-      ctx.textAlign = "center";
-      ctx.textBaseline = "alphabetic";
-      ctx.font = "700 12px 'Trebuchet MS', 'Segoe UI', sans-serif";
-      ctx.fillStyle = "#165e65";
-      ctx.fillText(
-        isVictory
-          ? "ALL FIVE DEPTHS CONQUERED"
-          : "DEPTH " + maze.level.roman + " OF V CLEARED",
-        WIDTH * 0.5,
-        cy + 48
-      );
-
-      ctx.font = "700 34px Georgia, serif";
-      ctx.fillStyle = "#22160c";
-      ctx.fillText(
-        isVictory ? "Sovereign of Lanterndeep" : maze.level.name + " Cleared",
-        WIDTH * 0.5,
-        cy + 88
-      );
-
-      ctx.font = "italic 15px Georgia, serif";
-      ctx.fillStyle = "#523e28";
-      ctx.fillText(
-        isVictory
-          ? "Your lantern has illuminated the deepest vault of the sunken labyrinth."
-          : "The Cyan Gate sealed behind you as the stairwell opened deeper below.",
-        WIDTH * 0.5,
-        cy + 116
-      );
-
-      // Rank Seal
-      var sealX = WIDTH * 0.5;
-      var sealY = cy + 168;
-      ctx.fillStyle = "#124c54";
-      ctx.strokeStyle = "#d9b676";
-      ctx.lineWidth = 2.4;
-      ctx.beginPath();
-      ctx.arc(sealX, sealY, 30, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = "700 28px Georgia, serif";
-      ctx.fillStyle = "#92fff0";
-      ctx.fillText(isVictory ? "★" : rank.grade, sealX, sealY + 1);
-
-      ctx.font = "700 14px Georgia, serif";
-      ctx.fillStyle = "#2c1e12";
-      ctx.fillText(
-        isVictory ? "Grand Cartographer of the Abyss" : "Seal: " + rank.title,
-        WIDTH * 0.5,
-        cy + 216
-      );
-
-      // 4 Stat boxes
-      var stats;
-      if (isVictory) {
-        var avgChart = Math.round(state.campaign.totalExploration / Lanterndeep.LEVELS.length);
-        stats = [
-          { label: "TOTAL TIME", value: formatTime(state.campaign.totalTime) },
-          { label: "TOTAL STEPS", value: String(state.campaign.totalSteps) },
-          { label: "ALL SHARDS", value: String(state.campaign.totalShards) },
-          { label: "AVG CHARTED", value: avgChart + "%" }
-        ];
+    function sidebarButton(box, label, hovered, primary) {
+      roundRectPath(ctx, box.x, box.y, box.w, box.h, 8);
+      var grad = ctx.createLinearGradient(0, box.y, 0, box.y + box.h);
+      if (primary) {
+        grad.addColorStop(0, hovered ? "#12857c" : "#0d6e66");
+        grad.addColorStop(1, hovered ? "#0a5a54" : "#08423e");
       } else {
-        stats = [
-          { label: "STAGE TIME", value: formatTime(state.elapsed) },
-          { label: "STEPS TAKEN", value: String(state.steps) },
-          { label: "SHARDS LIT", value: state.collectedShards + " / " + maze.shards.length },
-          { label: "CHARTED", value: exploredPct + "%" }
-        ];
+        grad.addColorStop(0, hovered ? "#f6ecd2" : "#ecdcba");
+        grad.addColorStop(1, hovered ? "#e9d6ab" : "#ddc491");
       }
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = primary ? INK.gate : "rgba(122, 94, 52, 0.6)";
+      ctx.lineWidth = hovered ? 2 : 1.3;
+      ctx.stroke();
+      text(
+        ctx,
+        label,
+        box.x + box.w / 2,
+        box.y + box.h / 2 + 6,
+        "700 15px " + SANS,
+        primary ? "#eafffa" : INK.parchmentInk,
+        "center"
+      );
+    }
 
-      var sw = 128;
-      var sh = 74;
-      var sGap = 14;
-      var sxStart = cx + (cw - (sw * 4 + sGap * 3)) * 0.5;
-      var sy = cy + 244;
+    function paintSidebarButtons(state) {
+      sidebarButton(BUTTONS.pulse, "PULSE (" + state.pulsesLeft + ")", state.hoverButton === "pulse", true);
+      sidebarButton(BUTTONS.restart, "R", state.hoverButton === "restart", false);
+      var muted = root.Audio && typeof root.Audio.isMuted === "function" ? root.Audio.isMuted() : false;
+      sidebarButton(BUTTONS.mute, muted ? "MUTED" : "SFX", state.hoverButton === "mute", false);
+    }
 
-      for (var i = 0; i < stats.length; i++) {
-        var sx = sxStart + i * (sw + sGap);
-        roundRectPath(ctx, sx, sy, sw, sh, 7);
-        ctx.fillStyle = "rgba(14, 38, 48, 0.9)";
-        ctx.fill();
-        ctx.strokeStyle = "rgba(210, 174, 112, 0.45)";
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
+    // --------------------------------------------------------------
+    // Pass 7c: transient banner across the top of the play field.
+    // --------------------------------------------------------------
+    function paintBanner(state) {
+      if (state.bannerTimer <= 0 || !state.bannerText) return;
+      var fadeIn = clamp((state.bannerDuration - state.bannerTimer) / 0.35, 0, 1);
+      var fadeOut = clamp(state.bannerTimer / 0.6, 0, 1);
+      var alpha = Math.min(fadeIn, fadeOut);
+      var w = 640;
+      var h = 74;
+      var x = VIEW.x + (VIEW.w - w) / 2;
+      var y = VIEW.y + 18 - (1 - fadeIn) * 10;
 
-        ctx.textAlign = "center";
-        ctx.textBaseline = "top";
-        ctx.font = "700 10px 'Trebuchet MS', 'Segoe UI', sans-serif";
-        ctx.fillStyle = "#a3ccc7";
-        ctx.fillText(stats[i].label, sx + sw * 0.5, sy + 14);
-
-        ctx.textBaseline = "middle";
-        ctx.font = "700 22px Georgia, serif";
-        ctx.fillStyle = "#f4e5c8";
-        ctx.fillText(stats[i].value, sx + sw * 0.5, sy + 49);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      roundRectPath(ctx, x, y, w, h, 10);
+      ctx.fillStyle = "rgba(6, 24, 33, 0.88)";
+      ctx.fill();
+      ctx.strokeStyle = INK.brassDim;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      text(ctx, state.bannerText, x + w / 2, y + 32, "700 19px " + SERIF, INK.cream, "center");
+      if (state.bannerSubtext) {
+        text(ctx, state.bannerSubtext, x + w / 2, y + 56, "italic 13.5px " + SERIF, INK.muted, "center");
       }
-
-      // Primary action button
-      var pBtn = LAYOUT.buttons.modalPrimary;
-      var pHover = state.hoverButton === "modalPrimary";
-      roundRectPath(ctx, pBtn.x, pBtn.y, pBtn.w, pBtn.h, 8);
-      var pGrad = ctx.createLinearGradient(pBtn.x, pBtn.y, pBtn.x, pBtn.y + pBtn.h);
-      pGrad.addColorStop(0, pHover ? "#1e7a80" : "#145d64");
-      pGrad.addColorStop(1, pHover ? "#0f4b52" : "#0b3940");
-      ctx.fillStyle = pGrad;
-      ctx.fill();
-      ctx.strokeStyle = pHover ? "#84fff0" : "#4ee8d2";
-      ctx.lineWidth = 2.2;
-      ctx.stroke();
-
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = "700 17px Georgia, serif";
-      ctx.fillStyle = "#f4fffd";
-      ctx.fillText(
-        isVictory ? "BEGIN NEW EXPEDITION" : "DESCEND TO DEPTH " + Lanterndeep.LEVELS[state.levelIndex + 1].roman,
-        pBtn.x + pBtn.w * 0.5,
-        pBtn.y + pBtn.h * 0.5 + 1
-      );
-
-      // Secondary action button
-      var sBtn = LAYOUT.buttons.modalSecondary;
-      var sHover = state.hoverButton === "modalSecondary";
-      roundRectPath(ctx, sBtn.x, sBtn.y, sBtn.w, sBtn.h, 6);
-      ctx.fillStyle = sHover ? "rgba(86, 62, 36, 0.22)" : "rgba(86, 62, 36, 0.1)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(86, 62, 36, 0.45)";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-
-      ctx.font = "700 12.5px 'Trebuchet MS', 'Segoe UI', sans-serif";
-      ctx.fillStyle = "#3f2d1b";
-      ctx.fillText(
-        isVictory ? "RETURN TO COVER" : "REPLAY THIS DEPTH (R)",
-        sBtn.x + sBtn.w * 0.5,
-        sBtn.y + sBtn.h * 0.5 + 0.5
-      );
-
       ctx.restore();
     }
 
-    function render(state, dt) {
-      var metrics = updateCamera(state.maze, {
-        x: state.player.renderX,
-        y: state.player.renderY
-      }, dt);
+    // --------------------------------------------------------------
+    // Pass 7d: title / level-clear / victory modals.
+    // --------------------------------------------------------------
+    function dimStage(alpha) {
+      ctx.fillStyle = "rgba(2, 10, 16, " + alpha + ")";
+      ctx.fillRect(0, 0, STAGE_W, STAGE_H);
+    }
 
-      drawBackgroundFrame();
-      drawTopHud(state);
-      drawMazeViewport(state, metrics);
-      drawSidebar(state);
+    function modalCard(w, h) {
+      var box = { x: STAGE_W / 2 - w / 2, y: STAGE_H / 2 - h / 2, w: w, h: h };
+      ctx.save();
+      ctx.shadowColor = "rgba(0, 0, 0, 0.65)";
+      ctx.shadowBlur = 42;
+      ctx.shadowOffsetY = 14;
+      parchmentPanel(box, 14);
+      ctx.restore();
+      return box;
+    }
 
-      if (state.mode === "TITLE") {
-        drawTitleOverlay(state);
-      } else if (state.mode === "LEVEL_CLEAR" || state.mode === "VICTORY") {
-        drawSummaryOverlay(state);
+    function bigButton(box, label, hovered, primary) {
+      roundRectPath(ctx, box.x, box.y, box.w, box.h, 9);
+      var grad = ctx.createLinearGradient(0, box.y, 0, box.y + box.h);
+      if (primary) {
+        grad.addColorStop(0, hovered ? "#14948a" : "#0e7a72");
+        grad.addColorStop(1, hovered ? "#0a5f58" : "#07463f");
+      } else {
+        grad.addColorStop(0, hovered ? "#f8efD6" : "#efe0bd");
+        grad.addColorStop(1, hovered ? "#ecd9ac" : "#e0c892");
       }
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = primary ? INK.gate : "rgba(122, 94, 52, 0.65)";
+      ctx.lineWidth = hovered ? 2.4 : 1.6;
+      ctx.stroke();
+      text(
+        ctx,
+        label,
+        box.x + box.w / 2,
+        box.y + box.h / 2 + 7,
+        "700 17px " + SERIF,
+        primary ? "#eafffa" : INK.parchmentInk,
+        "center"
+      );
+    }
+
+    function featureTile(x, y, w, title, blurb, iconKind) {
+      roundRectPath(ctx, x, y, w, 108, 10);
+      var grad = ctx.createLinearGradient(0, y, 0, y + 108);
+      grad.addColorStop(0, "#10303d");
+      grad.addColorStop(1, "#081e29");
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = INK.brassDim;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      var cx = x + w / 2;
+      var cy = y + 34;
+      ctx.save();
+      if (iconKind === "shard") {
+        diamondPath(ctx, cx, cy, 11, 17);
+        ctx.fillStyle = INK.ember;
+        ctx.shadowColor = INK.ember;
+        ctx.shadowBlur = 14;
+        ctx.fill();
+      } else if (iconKind === "pulse") {
+        ctx.strokeStyle = INK.gate;
+        ctx.lineWidth = 2.4;
+        [16, 10].forEach(function (r) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.stroke();
+        });
+        ctx.fillStyle = INK.gate;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 3.4, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = INK.gate;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(cx - 13, cy + 16);
+        ctx.lineTo(cx - 13, cy - 2);
+        ctx.quadraticCurveTo(cx - 13, cy - 17, cx, cy - 17);
+        ctx.quadraticCurveTo(cx + 13, cy - 17, cx + 13, cy - 2);
+        ctx.lineTo(cx + 13, cy + 16);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      text(ctx, title, cx, y + 74, "700 15.5px " + SERIF, INK.cream, "center");
+      text(ctx, blurb, cx, y + 94, "12px " + SANS, INK.muted, "center");
+    }
+
+    function paintTitle(state) {
+      dimStage(0.62);
+      var card = modalCard(660, 520);
+      var cx = STAGE_W / 2;
+      paintCompass(cx, card.y + 58, 21);
+      text(ctx, "LANTERNDEEP", cx, card.y + 128, "700 47px " + SERIF, INK.parchmentInk, "center");
+      text(ctx, "The Sunken Maze", cx, card.y + 160, "italic 700 21px " + SERIF, "#0f6e66", "center");
+
+      ctx.strokeStyle = "rgba(122, 94, 52, 0.45)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(card.x + 70, card.y + 182);
+      ctx.lineTo(card.x + card.w - 70, card.y + 182);
+      ctx.stroke();
+
+      text(
+        ctx,
+        "Descend as a Lantern Night-Walker across five drowned stone labyrinths.",
+        cx,
+        card.y + 214,
+        "15.5px " + SERIF,
+        INK.parchmentInk,
+        "center"
+      );
+      text(
+        ctx,
+        "Recover every Ember Shard hidden in dead ends to unseal the Cyan Exit Gate.",
+        cx,
+        card.y + 238,
+        "15.5px " + SERIF,
+        INK.parchmentInk,
+        "center"
+      );
+
+      var tileW = 184;
+      var tileY = card.y + 262;
+      featureTile(card.x + 42, tileY, tileW, "Ember Shards", "Hidden in dead ends", "shard");
+      featureTile(card.x + 238, tileY, tileW, "Reveal Pulse", "Space pierces stone", "pulse");
+      featureTile(card.x + 434, tileY, tileW, "Cyan Exit Gate", "Unseals when all lit", "gate");
+
+      text(
+        ctx,
+        "WASD / Arrows: Move   ·   Click: Auto-Path   ·   Space: Reveal Pulse   ·   R: Restart   ·   M: Mute",
+        cx,
+        card.y + 402,
+        "700 13px " + SANS,
+        INK.parchmentSoft,
+        "center"
+      );
+      bigButton(BUTTONS.startAction, "DESCEND INTO THE MAZE", state.hoverButton === "startAction", true);
+    }
+
+    function statRow(cx, y, label, value) {
+      text(ctx, label, cx - 16, y, "14px " + SANS, INK.parchmentSoft, "right");
+      text(ctx, value, cx + 16, y, "700 17px " + SERIF, INK.parchmentInk, "left");
+    }
+
+    function paintLevelClear(state) {
+      dimStage(0.55);
+      var card = modalCard(560, 430);
+      var cx = STAGE_W / 2;
+      var level = root.LEVELS[state.levelIndex];
+      var next = root.LEVELS[state.levelIndex + 1];
+
+      paintCompass(cx, card.y + 52, 18);
+      text(ctx, "DEPTH " + level.roman + " CHARTED", cx, card.y + 112, "700 32px " + SERIF, INK.parchmentInk, "center");
+      text(
+        ctx,
+        "The gate sighs shut behind you. The water below is darker still.",
+        cx,
+        card.y + 140,
+        "italic 14.5px " + SERIF,
+        INK.parchmentSoft,
+        "center"
+      );
+
+      var charted = root.Maze.getExplorationPercent(state.maze);
+      statRow(cx, card.y + 188, "Time", fmtClock(state.elapsed));
+      statRow(cx, card.y + 220, "Steps", String(state.steps));
+      statRow(cx, card.y + 252, "Ember Shards", state.collectedShards + " / " + state.maze.shards.length);
+      statRow(cx, card.y + 284, "Charted", charted + "%");
+
+      if (next) {
+        text(
+          ctx,
+          "Next: Depth " + next.roman + " · " + next.name,
+          cx,
+          card.y + 326,
+          "700 15px " + SERIF,
+          "#0f6e66",
+          "center"
+        );
+      }
+      bigButton(BUTTONS.modalPrimary, "DESCEND DEEPER", state.hoverButton === "modalPrimary", true);
+      bigButton(BUTTONS.modalSecondary, "REPLAY DEPTH", state.hoverButton === "modalSecondary", false);
+    }
+
+    function paintVictory(state) {
+      dimStage(0.58);
+      var card = modalCard(600, 470);
+      var cx = STAGE_W / 2;
+      var camp = state.campaign;
+
+      // A ring of lit shards crowns the card.
+      for (var i = 0; i < 7; i++) {
+        var sx = cx + (i - 3) * 44;
+        var sy = card.y + 54 + Math.abs(i - 3) * 5;
+        ctx.save();
+        diamondPath(ctx, sx, sy, 9, 14);
+        ctx.fillStyle = INK.ember;
+        ctx.shadowColor = INK.ember;
+        ctx.shadowBlur = 13;
+        ctx.fill();
+        ctx.restore();
+      }
+
+      text(ctx, "THE BELLTOWER VAULT", cx, card.y + 122, "700 34px " + SERIF, INK.parchmentInk, "center");
+      text(ctx, "You surface with every ember lit.", cx, card.y + 152, "italic 700 17px " + SERIF, "#0f6e66", "center");
+      text(
+        ctx,
+        "Five drowned labyrinths charted, and the lantern still burning.",
+        cx,
+        card.y + 180,
+        "14.5px " + SERIF,
+        INK.parchmentSoft,
+        "center"
+      );
+
+      statRow(cx, card.y + 228, "Total Time", fmtClock(camp.totalTime));
+      statRow(cx, card.y + 260, "Total Steps", String(camp.totalSteps));
+      statRow(cx, card.y + 292, "Ember Shards", String(camp.totalShards));
+      statRow(cx, card.y + 324, "Average Charted", Math.round(camp.totalExploration / root.LEVELS.length) + "%");
+
+      bigButton(BUTTONS.modalPrimary, "NEW EXPEDITION", state.hoverButton === "modalPrimary", true);
+      bigButton(BUTTONS.modalSecondary, "TITLE SCREEN", state.hoverButton === "modalSecondary", false);
+    }
+
+    // --------------------------------------------------------------
+    // Frame assembly.
+    // --------------------------------------------------------------
+    function render(state, dt) {
+      if (!state.maze) return;
+      fitCamera(state.maze);
+
+      paintBackdrop(state);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
+      ctx.clip();
+      paintFloors(state);
+      paintGate(state);
+      paintWalls(state);
+      paintShards(state);
+      paintRoute(state);
+      paintRipples(state);
+      var lanternPx = paintBearer(state);
+      paintParticles(state);
+      ctx.restore();
+
+      paintDarkness(state, lanternPx);
+      paintStatStrip(state);
+      paintSidebar(state);
+      paintBanner(state);
+
+      if (state.mode === "TITLE") paintTitle(state);
+      else if (state.mode === "LEVEL_CLEAR") paintLevelClear(state);
+      else if (state.mode === "VICTORY") paintVictory(state);
     }
 
     return {
@@ -1917,8 +1510,5 @@
     };
   }
 
-  Lanterndeep.Renderer = {
-    create: createRenderer,
-    LAYOUT: LAYOUT
-  };
+  root.Renderer = { create: createRenderer };
 })(window);
